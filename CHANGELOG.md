@@ -9,6 +9,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#393](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/393) | Match rule values whatever their case, and add the `cased` modifier and the `\|re\|i` flag |
 
 ### Removed
 

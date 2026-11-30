@@ -12,6 +12,16 @@
         "filter": [
           "rule_term_limit_filter"
         ]
+      },
+      "rule_ci_analyzer": {
+        "tokenizer": "keyword",
+        "char_filter": [
+          "rule_ws_filter"
+        ],
+        "filter": [
+          "lowercase",
+          "rule_term_limit_filter"
+        ]
       }
     },
     "normalizer": {
@@ -19,6 +29,15 @@
         "type": "custom",
         "char_filter": [
           "rule_ws_filter"
+        ]
+      },
+      "rule_ci_normalizer": {
+        "type": "custom",
+        "char_filter": [
+          "rule_ws_filter"
+        ],
+        "filter": [
+          "lowercase"
         ]
       }
     },

@@ -45,6 +45,13 @@ public class SigmaModifierFacade {
         modifierMap.put("gt", SigmaGreaterThanModifier.class);
         modifierMap.put("gte", SigmaGreaterThanEqualModifier.class);
         modifierMap.put("exists", SigmaExistsModifier.class);
+        modifierMap.put("cased", SigmaCasedModifier.class);
+        modifierMap.put("i", SigmaRegularExpressionFlagModifier.IgnoreCase.class);
+        modifierMap.put("ignorecase", SigmaRegularExpressionFlagModifier.IgnoreCase.class);
+        modifierMap.put("m", SigmaRegularExpressionFlagModifier.Multiline.class);
+        modifierMap.put("multiline", SigmaRegularExpressionFlagModifier.Multiline.class);
+        modifierMap.put("s", SigmaRegularExpressionFlagModifier.DotAll.class);
+        modifierMap.put("dotall", SigmaRegularExpressionFlagModifier.DotAll.class);
     }
 
     public static SigmaModifier sigmaModifier(
@@ -86,6 +93,14 @@ public class SigmaModifierFacade {
             return new SigmaGreaterThanEqualModifier(detectionItem, appliedModifiers);
         } else if (clazz.equals(SigmaExistsModifier.class)) {
             return new SigmaExistsModifier(detectionItem, appliedModifiers);
+        } else if (clazz.equals(SigmaCasedModifier.class)) {
+            return new SigmaCasedModifier(detectionItem, appliedModifiers);
+        } else if (clazz.equals(SigmaRegularExpressionFlagModifier.IgnoreCase.class)) {
+            return new SigmaRegularExpressionFlagModifier.IgnoreCase(detectionItem, appliedModifiers);
+        } else if (clazz.equals(SigmaRegularExpressionFlagModifier.Multiline.class)) {
+            return new SigmaRegularExpressionFlagModifier.Multiline(detectionItem, appliedModifiers);
+        } else if (clazz.equals(SigmaRegularExpressionFlagModifier.DotAll.class)) {
+            return new SigmaRegularExpressionFlagModifier.DotAll(detectionItem, appliedModifiers);
         }
         throw new SigmaModifierError("modifier not found-" + clazz.getName());
     }

@@ -417,7 +417,19 @@ public class RuleIndices {
         List<Rule> queries = new ArrayList<>();
         for (String ruleStr : rules) {
             SigmaRule rule = SigmaRule.fromYaml(ruleStr, true);
-            // TODO: Check if there are cx errors from the rule created and throw errors
+            if (rule.getErrors() != null && !rule.getErrors().getErrors().isEmpty()) {
+                // A rule the parser rejects has no detection to convert. Skip it rather than fail
+                // the whole import: the bundled rules are upstream content, and some use regular
+                // expression syntax this backend refuses, such as inline flags.
+                log.warn(
+                        "Skipping bundled {} rule [{}]: {}",
+                        category,
+                        rule.getTitle(),
+                        rule.getErrors().getErrors().stream()
+                                .map(Throwable::getMessage)
+                                .collect(Collectors.joining("; ")));
+                continue;
+            }
             backend.resetQueryFields();
             List<Object> ruleQueries = backend.convertRule(rule);
             Set<String> queryFieldNames = backend.getQueryFields().keySet();

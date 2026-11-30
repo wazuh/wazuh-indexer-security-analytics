@@ -25,6 +25,7 @@ import org.opensearch.ResourceAlreadyExistsException;
 import org.opensearch.action.ActionRunnable;
 import org.opensearch.action.StepListener;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
@@ -35,6 +36,7 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.GroupedActionListener;
 import org.opensearch.action.support.HandledTransportAction;
+import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.WriteRequest.RefreshPolicy;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
@@ -144,6 +146,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class TransportIndexDetectorAction
@@ -1933,6 +1936,38 @@ public class TransportIndexDetectorAction
         }
     }
 
+    /**
+     * Deletes every generation of a detector query index and of its chained-findings index, once no
+     * monitor uses them. Best effort: a failure is logged and the indices are left behind, which
+     * costs disk only.
+     *
+     * @param ruleIndex the query index alias the detector used.
+     */
+    void deleteQueryIndexFamily(String ruleIndex) {
+        Pattern family =
+                Pattern.compile("^" + Pattern.quote(ruleIndex) + "(_chained_findings)?-\\d{6}$");
+        String[] indices =
+                this.clusterService.state().metadata().indices().keySet().stream()
+                        .filter(name -> family.matcher(name).matches())
+                        .toArray(String[]::new);
+        if (indices.length == 0) {
+            return;
+        }
+        this.client
+                .admin()
+                .indices()
+                .delete(
+                        new DeleteIndexRequest(indices).indicesOptions(IndicesOptions.lenientExpandHidden()),
+                        ActionListener.wrap(
+                                response ->
+                                        log.info("Deleted the replaced query indices {}", Arrays.toString(indices)),
+                                e ->
+                                        log.warn(
+                                                "Could not delete the replaced query indices {}: {}",
+                                                Arrays.toString(indices),
+                                                e.getMessage())));
+    }
+
     class AsyncIndexDetectorsAction {
         private final IndexDetectorRequest request;
 
@@ -1947,6 +1982,12 @@ public class TransportIndexDetectorAction
          * request is not an update of an existing detector. Used to log state transitions.
          */
         private Boolean previousEnabled;
+
+        /**
+         * The query index this update moves the detector away from, deleted once the detector is
+         * stored, or {@code null} when the detector keeps its query index.
+         */
+        private String replacedRuleIndex;
 
         AsyncIndexDetectorsAction(
                 User user,
@@ -2276,7 +2317,24 @@ public class TransportIndexDetectorAction
                     .getDetector()
                     .setFindingsIndexPattern(DetectorMonitorConfig.getFindingsIndexPattern(ruleTopic));
             if (currentDetector.getRuleIndex().contains("optimized")) {
-                this.request.getDetector().setRuleIndex(currentDetector.getRuleIndex());
+                if (DetectorMonitorConfig.predatesCaseInsensitiveMatching(
+                        TransportIndexDetectorAction.this.clusterService.state().metadata(),
+                        currentDetector.getRuleIndex())) {
+                    // Its analysis keeps the case and cannot change, and the mapping of a current
+                    // monitor names analysis it does not have. A new dedicated query index is created
+                    // from the current template, and the old one goes once the detector points away.
+                    this.replacedRuleIndex = currentDetector.getRuleIndex();
+                    this.request
+                            .getDetector()
+                            .setRuleIndex(DetectorMonitorConfig.getRuleIndexOptimized(ruleTopic));
+                    log.info(
+                            "Detector [{}] moves from query index [{}] to [{}]: rules now match whatever their case",
+                            currentDetector.getId(),
+                            this.replacedRuleIndex,
+                            this.request.getDetector().getRuleIndex());
+                } else {
+                    this.request.getDetector().setRuleIndex(currentDetector.getRuleIndex());
+                }
             } else {
                 if (TransportIndexDetectorAction.this.enableDetectorWithDedicatedQueryIndices) {
                     // disabling the setting after enabling it will mean delete & re-create the detector
@@ -2775,6 +2833,10 @@ public class TransportIndexDetectorAction
                             Detector responseDetector = AsyncIndexDetectorsAction.this.request.getDetector();
                             responseDetector.setId(response.getId());
                             AsyncIndexDetectorsAction.this.logEnabledStateChange(responseDetector);
+                            if (AsyncIndexDetectorsAction.this.replacedRuleIndex != null) {
+                                TransportIndexDetectorAction.this.deleteQueryIndexFamily(
+                                        AsyncIndexDetectorsAction.this.replacedRuleIndex);
+                            }
                             AsyncIndexDetectorsAction.this.onOperation(response, responseDetector);
                         }
 

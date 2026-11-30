@@ -70,10 +70,10 @@ public class LogtestQueryIndexTests extends OpenSearchTestCase {
                                                 "properties",
                                                 mutable(Map.of("duration", mutable(Map.of("type", "long"))))))));
 
-        LogtestQueryIndex.applyAnalysisOverrides(properties);
+        LogtestQueryIndex.applyAnalysisOverrides(properties, Set.of());
 
-        assertEquals("rule_ws_normalizer", leaf(properties, "url", "original").get("normalizer"));
-        assertEquals("rule_analyzer", leaf(properties, "message").get("analyzer"));
+        assertEquals("rule_ci_normalizer", leaf(properties, "url", "original").get("normalizer"));
+        assertEquals("rule_ci_analyzer", leaf(properties, "message").get("analyzer"));
         // Numeric fields need no analysis, and giving them any would break the mapping.
         assertNull(leaf(properties, "event", "duration").get("normalizer"));
         assertNull(leaf(properties, "event", "duration").get("analyzer"));
@@ -96,11 +96,48 @@ public class LogtestQueryIndexTests extends OpenSearchTestCase {
                                 "message",
                                 mutable(Map.of("type", "match_only_text"))));
 
-        LogtestQueryIndex.applyAnalysisOverrides(properties);
+        LogtestQueryIndex.applyAnalysisOverrides(properties, Set.of());
 
-        assertEquals("rule_analyzer", leaf(properties, "process", "command_line").get("analyzer"));
+        assertEquals("rule_ci_analyzer", leaf(properties, "process", "command_line").get("analyzer"));
         assertEquals("match_only_text", leaf(properties, "process", "command_line").get("type"));
-        assertEquals("rule_analyzer", leaf(properties, "message").get("analyzer"));
+        assertEquals("rule_ci_analyzer", leaf(properties, "message").get("analyzer"));
+    }
+
+    public void testRuleFieldsGetTheCasedSubField() {
+        // The cased modifier and |re match field.cased, which keeps the case: every field a rule
+        // names has it, with its type and ignore_above, and the other fields index their value once.
+        Map<String, Object> properties =
+                mutable(
+                        Map.of(
+                                "process",
+                                mutable(
+                                        Map.of(
+                                                "properties",
+                                                mutable(
+                                                        Map.of(
+                                                                "name",
+                                                                mutable(Map.of("type", "keyword", "ignore_above", 4096)),
+                                                                "title",
+                                                                mutable(Map.of("type", "keyword")))))),
+                                "message",
+                                mutable(Map.of("type", "match_only_text"))));
+
+        LogtestQueryIndex.applyAnalysisOverrides(properties, Set.of("process.name", "message"));
+
+        assertEquals(
+                Map.of(
+                        "cased",
+                        Map.of("type", "keyword", "normalizer", "rule_ws_normalizer", "ignore_above", 4096)),
+                leaf(properties, "process", "name").get("fields"));
+        assertEquals(
+                Map.of("cased", Map.of("type", "match_only_text", "analyzer", "rule_analyzer")),
+                leaf(properties, "message").get("fields"));
+        assertNull(leaf(properties, "process", "title").get("fields"));
+        assertEquals("rule_ci_normalizer", leaf(properties, "process", "title").get("normalizer"));
+        // The sub-field parameters never land on the field itself.
+        assertFalse(
+                leaf(properties, "process", "name").keySet().stream()
+                        .anyMatch(k -> k.startsWith("fields.")));
     }
 
     public void testNestedContainersKeepTheirType() {
@@ -115,12 +152,12 @@ public class LogtestQueryIndexTests extends OpenSearchTestCase {
                                                 "properties",
                                                 mutable(Map.of("user", mutable(Map.of("type", "keyword"))))))));
 
-        LogtestQueryIndex.applyAnalysisOverrides(properties);
+        LogtestQueryIndex.applyAnalysisOverrides(properties, Set.of());
 
         Map<String, Object> related = leaf(properties, "related");
         assertEquals("nested", related.get("type"));
         assertNull("a nested container is not a leaf to analyze", related.get("normalizer"));
-        assertEquals("rule_ws_normalizer", leaf(properties, "related", "user").get("normalizer"));
+        assertEquals("rule_ci_normalizer", leaf(properties, "related", "user").get("normalizer"));
     }
 
     public void testMergeKeepsTheFirstMappingOfAConflictingField() {
@@ -164,9 +201,9 @@ public class LogtestQueryIndexTests extends OpenSearchTestCase {
         Map<String, Object> target = new HashMap<>();
 
         LogtestQueryIndex.mergeProperties(source, target, "wazuh-events-v5-web");
-        LogtestQueryIndex.applyAnalysisOverrides(target);
+        LogtestQueryIndex.applyAnalysisOverrides(target, Set.of());
 
-        assertEquals("rule_analyzer", leaf(target, "message").get("analyzer"));
+        assertEquals("rule_ci_analyzer", leaf(target, "message").get("analyzer"));
         assertNull(leaf(source, "message").get("analyzer"));
     }
 
@@ -244,9 +281,9 @@ public class LogtestQueryIndexTests extends OpenSearchTestCase {
         LogtestQueryIndex.declareFieldsFromDynamicTemplates(
                 properties, Set.of("url.original"), wcsTemplates());
 
-        LogtestQueryIndex.applyAnalysisOverrides(properties);
+        LogtestQueryIndex.applyAnalysisOverrides(properties, Set.of());
 
-        assertEquals("rule_ws_normalizer", leaf(properties, "url", "original").get("normalizer"));
+        assertEquals("rule_ci_normalizer", leaf(properties, "url", "original").get("normalizer"));
     }
 
     public void testAFieldDeclaredNowhereStaysUnmapped() {
