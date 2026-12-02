@@ -17,6 +17,8 @@
 package org.opensearch.securityanalytics.transport;
 
 import org.apache.lucene.search.join.ScoreMode;
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.ActionRunnable;
 import org.opensearch.action.get.GetRequest;
@@ -65,6 +67,7 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.opensearch.securityanalytics.model.Detector.NO_VERSION;
 
@@ -176,7 +179,6 @@ public class TransportDeleteRuleAction
         private final ActionListener<DeleteRuleResponse> listener;
         private final AtomicReference<Object> response;
         private final AtomicBoolean counter = new AtomicBoolean();
-        private final AtomicInteger checker = new AtomicInteger();
         private final Task task;
 
         AsyncDeleteRuleAction(
@@ -318,6 +320,7 @@ public class TransportDeleteRuleAction
                                         }
                                     } catch (IOException ex) {
                                         onFailures(ex);
+                                        return;
                                     }
 
                                     updateDetectors(detectors);
@@ -336,40 +339,57 @@ public class TransportDeleteRuleAction
             }
         }
 
+        /**
+         * Removes the rule from every detector that uses it, then deletes the rule. The answer waits
+         * for every detector update: answering on the first failure let the caller act on it (for
+         * example, a rollback adding the rule back to its detectors) while another update was still
+         * removing the rule. If any update fails, the rule is not deleted.
+         */
         private void updateDetectors(List<Detector> detectors) {
+            if (detectors.isEmpty()) {
+                deleteRule(request.getRuleId());
+                return;
+            }
+            DetectorUpdates updates =
+                    new DetectorUpdates(
+                            detectors.size(), this::onFailures, () -> deleteRule(request.getRuleId()));
             for (Detector detector : detectors) {
                 IndexDetectorRequest indexRequest =
                         new IndexDetectorRequest(
                                 detector.getId(), request.getRefreshPolicy(), RestRequest.Method.PUT, detector);
-                client.execute(
-                        IndexDetectorAction.INSTANCE,
-                        indexRequest,
-                        new ActionListener<>() {
-                            @Override
-                            public void onResponse(IndexDetectorResponse response) {
-                                if (response.getStatus() != RestStatus.OK) {
-                                    onFailures(
-                                            new OpenSearchStatusException(
-                                                    String.format(
-                                                            Locale.getDefault(),
-                                                            "Rule with id %s cannot be deleted",
-                                                            request.getRuleId()),
-                                                    RestStatus.INTERNAL_SERVER_ERROR));
+                AtomicBoolean finished = new AtomicBoolean();
+                Consumer<Exception> finish =
+                        e -> {
+                            if (finished.compareAndSet(false, true)) {
+                                updates.done(e);
+                            }
+                        };
+                try {
+                    client.execute(
+                            IndexDetectorAction.INSTANCE,
+                            indexRequest,
+                            new ActionListener<>() {
+                                @Override
+                                public void onResponse(IndexDetectorResponse response) {
+                                    finish.accept(
+                                            response.getStatus() == RestStatus.OK
+                                                    ? null
+                                                    : new OpenSearchStatusException(
+                                                            String.format(
+                                                                    Locale.getDefault(),
+                                                                    "Rule with id %s cannot be deleted",
+                                                                    request.getRuleId()),
+                                                            RestStatus.INTERNAL_SERVER_ERROR));
                                 }
-                                onComplete(request.getRuleId(), detectors.size());
-                            }
 
-                            @Override
-                            public void onFailure(Exception e) {
-                                onFailures(e);
-                            }
-                        });
-            }
-        }
-
-        private void onComplete(String ruleId, int target) {
-            if (checker.incrementAndGet() == target) {
-                deleteRule(ruleId);
+                                @Override
+                                public void onFailure(Exception e) {
+                                    finish.accept(e);
+                                }
+                            });
+                } catch (Exception e) {
+                    finish.accept(e);
+                }
             }
         }
 
@@ -462,6 +482,60 @@ public class TransportDeleteRuleAction
                                             return new DeleteRuleResponse(ruleId, NO_VERSION, RestStatus.NO_CONTENT);
                                         }
                                     }));
+        }
+    }
+
+    /**
+     * Collects the outcome of the detector updates a forced rule delete sends, and calls back once
+     * every one of them has finished: {@code onFailure} with the failure to report if any failed,
+     * {@code onSuccess} otherwise. A refusal (403) is reported in preference to other failures,
+     * because callers such as the Content Manager roll a change back only when it is refused.
+     */
+    static final class DetectorUpdates {
+        private final AtomicInteger pending;
+        private final AtomicReference<Exception> failure = new AtomicReference<>();
+        private final Consumer<Exception> onFailure;
+        private final Runnable onSuccess;
+
+        DetectorUpdates(int count, Consumer<Exception> onFailure, Runnable onSuccess) {
+            this.pending = new AtomicInteger(count);
+            this.onFailure = onFailure;
+            this.onSuccess = onSuccess;
+        }
+
+        /** Records that one update finished, with its failure or {@code null}. */
+        void done(Exception e) {
+            if (e != null) {
+                this.failure.accumulateAndGet(e, DetectorUpdates::preferred);
+            }
+            if (this.pending.decrementAndGet() == 0) {
+                Exception reported = this.failure.get();
+                if (reported != null) {
+                    this.onFailure.accept(reported);
+                    return;
+                }
+                try {
+                    this.onSuccess.run();
+                } catch (Exception cannotStart) {
+                    // The last update's guard has already counted it: report this here, or nothing answers.
+                    this.onFailure.accept(cannotStart);
+                }
+            }
+        }
+
+        private static Exception preferred(Exception current, Exception candidate) {
+            if (current == null) {
+                return candidate;
+            }
+            return isRefusal(candidate) && !isRefusal(current) ? candidate : current;
+        }
+
+        /**
+         * A 403, or a security exception anywhere in the cause chain, as the Content Manager reads it.
+         */
+        private static boolean isRefusal(Exception e) {
+            return ExceptionsHelper.status(e) == RestStatus.FORBIDDEN
+                    || ExceptionsHelper.unwrap(e, OpenSearchSecurityException.class) != null;
         }
     }
 }
