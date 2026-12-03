@@ -150,6 +150,10 @@ public class DetectorInput implements Writeable, ToXContentObject {
         this.customRules = customRules;
     }
 
+    public void setPrePackagedRules(List<DetectorRule> prePackagedRules) {
+        this.prePackagedRules = prePackagedRules;
+    }
+
     public String getDescription() {
         return description;
     }

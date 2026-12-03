@@ -81,6 +81,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -340,6 +341,32 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
                         "more than " + SecurityAnalyticsSettings.DEFAULT_MAX_RULES_PER_DETECTOR + " rules"));
     }
 
+    public void testValidateRuleCount_countsBothLists() {
+        int limit = SecurityAnalyticsSettings.DEFAULT_MAX_RULES_PER_DETECTOR;
+        List<DetectorRule> prePackaged =
+                IntStream.rangeClosed(1, limit)
+                        .mapToObj(i -> new DetectorRule("std-rule-" + i))
+                        .collect(Collectors.toList());
+        DetectorInput atLimit =
+                new DetectorInput(
+                        "test",
+                        List.of("index-1"),
+                        List.of(new DetectorRule("custom-rule-1")),
+                        prePackaged.subList(0, limit - 1));
+        DetectorInput overLimit =
+                new DetectorInput(
+                        "test", List.of("index-1"), List.of(new DetectorRule("custom-rule-1")), prePackaged);
+
+        assertNull(
+                TransportIndexDetectorAction.validateRuleCount(
+                        randomDetectorWithInputs(List.of(atLimit)), limit));
+        String error =
+                TransportIndexDetectorAction.validateRuleCount(
+                        randomDetectorWithInputs(List.of(overLimit)), limit);
+        assertNotNull(error);
+        assertTrue(error, error.contains("but found " + (limit + 1)));
+    }
+
     /** A detector over the limit, from {@code source}, sent by an internal caller or not. */
     private static IndexDetectorRequest overLimitRequest(String source, boolean internalCaller) {
         List<DetectorRule> rules =
@@ -448,15 +475,28 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
         assertNull(TransportIndexDetectorAction.validateSingleRuleSpace(detector));
     }
 
-    public void testValidateSingleRuleSpace_bothTypes_returnsError() {
+    /** A detector from {@code source} holding one pre-packaged and one custom rule. */
+    private static Detector mixedDetector(String source) {
         List<DetectorRule> prePackaged = List.of(new DetectorRule("std-rule-1"));
         List<DetectorRule> custom = List.of(new DetectorRule("custom-rule-1"));
         DetectorInput input = new DetectorInput("test", List.of("index-1"), custom, prePackaged);
         Detector detector = randomDetectorWithInputs(List.of(input));
+        detector.setSource(source);
+        return detector;
+    }
 
-        String error = TransportIndexDetectorAction.validateSingleRuleSpace(detector);
+    public void testValidateSingleRuleSpace_standardDetectorWithBothTypes_returnsError() {
+        String error =
+                TransportIndexDetectorAction.validateSingleRuleSpace(
+                        mixedDetector(Detector.STANDARD_SOURCE));
         assertNotNull(error);
         assertTrue(error.contains("both prepackaged and custom rules"));
+    }
+
+    public void testValidateSingleRuleSpace_userDetectorWithBothTypes_returnsNull() {
+        assertNull(
+                TransportIndexDetectorAction.validateSingleRuleSpace(
+                        mixedDetector(Detector.DEFAULT_SOURCE)));
     }
 
     public void testValidateSingleRuleSpace_emptyRules_returnsNull() {
@@ -526,6 +566,77 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 RuleMetadata.empty());
+    }
+
+    /** A stored rule of integration {@code category} in {@code space}. */
+    private static Rule ruleFrom(String id, String category, String space) {
+        Rule rule =
+                new Rule(
+                        id,
+                        1L,
+                        category,
+                        "logsource",
+                        Collections.<Value>emptyList(),
+                        Collections.<Value>emptyList(),
+                        "low",
+                        Collections.<Value>emptyList(),
+                        "stable",
+                        Instant.now(),
+                        Collections.<Value>emptyList(),
+                        Collections.<Value>emptyList(),
+                        "{}",
+                        Collections.<Value>emptyList(),
+                        Collections.emptyMap(),
+                        Collections.emptyMap(),
+                        RuleMetadata.empty());
+        rule.setSpace(space);
+        return rule;
+    }
+
+    public void testWithRuleOrigins_recordsIntegrationAndSpaceOfEachFoundRule() {
+        Rule standard = ruleFrom("std-1", "windows", "standard");
+        Rule custom = ruleFrom("sap-id-1", "windows-custom", "custom");
+
+        List<DetectorRule> prePackaged =
+                TransportIndexDetectorAction.withRuleOrigins(
+                        List.of(new DetectorRule("std-1")), Map.of("std-1", standard), "standard");
+        List<DetectorRule> customRules =
+                TransportIndexDetectorAction.withRuleOrigins(
+                        List.of(new DetectorRule("cm-id-1")), Map.of("cm-id-1", custom), "custom");
+
+        assertEquals("windows", prePackaged.get(0).getIntegration());
+        assertEquals("standard", prePackaged.get(0).getSpace());
+        assertEquals("cm-id-1", customRules.get(0).getId());
+        assertEquals("windows-custom", customRules.get(0).getIntegration());
+        assertEquals("custom", customRules.get(0).getSpace());
+    }
+
+    public void testWithRuleOrigins_ruleWithoutSpace_getsTheListDefault() {
+        Rule standard = ruleFrom("std-1", "windows", null);
+
+        List<DetectorRule> out =
+                TransportIndexDetectorAction.withRuleOrigins(
+                        List.of(new DetectorRule("std-1")), Map.of("std-1", standard), "standard");
+
+        assertEquals("standard", out.get(0).getSpace());
+    }
+
+    public void testWithRuleOrigins_ruleNotFound_dropsTheOriginTheClientSent() {
+        List<DetectorRule> out =
+                TransportIndexDetectorAction.withRuleOrigins(
+                        List.of(
+                                new DetectorRule("missing", "forged", "standard"),
+                                new DetectorRule("std-1", "forged", "custom")),
+                        Map.of("std-1", ruleFrom("std-1", "windows", "standard")),
+                        "standard");
+
+        assertEquals(
+                List.of("missing", "std-1"),
+                out.stream().map(DetectorRule::getId).collect(Collectors.toList()));
+        assertNull(out.get(0).getIntegration());
+        assertNull(out.get(0).getSpace());
+        assertEquals("windows", out.get(1).getIntegration());
+        assertEquals("standard", out.get(1).getSpace());
     }
 
     public void testFilterEnabledRules_dropsDisabled_keepsEnabledAndUnmarked() {

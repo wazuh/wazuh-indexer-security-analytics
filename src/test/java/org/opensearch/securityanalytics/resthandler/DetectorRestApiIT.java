@@ -26,6 +26,7 @@ import org.opensearch.client.Request;
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.commons.alerting.model.IntervalSchedule;
 import org.opensearch.commons.alerting.model.Monitor.MonitorType;
 import org.opensearch.core.rest.RestStatus;
@@ -38,6 +39,8 @@ import org.opensearch.securityanalytics.model.Detector;
 import org.opensearch.securityanalytics.model.DetectorInput;
 import org.opensearch.securityanalytics.model.DetectorRule;
 import org.opensearch.securityanalytics.model.DetectorTrigger;
+import org.opensearch.securityanalytics.model.Rule;
+import org.opensearch.securityanalytics.util.RuleIndices;
 import org.junit.Assert;
 
 import java.io.IOException;
@@ -930,11 +933,22 @@ public class DetectorRestApiIT extends SecurityAnalyticsRestTestCase {
                 randomDetectorType().toLowerCase(Locale.ROOT));
     }
 
+    /**
+     * A user detector runs Standard rules in {@code pre_packaged_rules} next to a Custom rule in
+     * {@code custom_rules}, records where each rule comes from, and its monitor matches both.
+     *
+     * <p>Wazuh: the rules REST endpoint is not registered, because all content enters through the
+     * Content Manager. The Custom rule is the copy of a pre-packaged rule that the Content Manager
+     * would store when a rule is promoted to the custom space, so the detector replaces one Standard
+     * rule with a Custom one. Detectors only read {@code wazuh-events-v5*} indices.
+     */
     @SuppressWarnings("unchecked")
-    // TODO: Disabled due to commented-out REST endpoints. Re-enable when endpoints are restored.
+    // TODO: the test cluster cannot create detectors yet. The bundled log types
+    // (OSMapping/logtypes.json) have no `space` and fail to load, and the bundled rules build
+    // doc-level queries with no name. Re-enable when the test cluster loads them.
     @AwaitsFix(bugUrl = "")
     public void testCreatingADetectorWithCustomRules() throws IOException {
-        String index = createTestIndex(randomIndex(), windowsIndexMapping());
+        String index = createTestIndex("wazuh-events-v5-mixed-detector", windowsIndexMapping());
 
         // Execute CreateMappingsAction to add alias mapping for index
         Request createMappingRequest = new Request("POST", SecurityAnalyticsPlugin.MAPPER_BASE_URI);
@@ -952,32 +966,23 @@ public class DetectorRestApiIT extends SecurityAnalyticsRestTestCase {
         Response response = client().performRequest(createMappingRequest);
         assertEquals(HttpStatus.SC_OK, response.getStatusLine().getStatusCode());
 
-        String rule = randomRule();
+        List<String> prePackagedRules = getRandomPrePackagedRules();
+        List<DetectorRule> standardRules =
+                prePackagedRules.subList(0, prePackagedRules.size() - 1).stream()
+                        .map(DetectorRule::new)
+                        .collect(Collectors.toList());
+        String replacedRule = prePackagedRules.get(prePackagedRules.size() - 1);
 
+        // A user detector with Standard rules only. Creating it loads the bundled rules.
+        Detector detector =
+                randomDetectorWithInputs(
+                        List.of(
+                                new DetectorInput(
+                                        "windows detector for security analytics",
+                                        List.of(index),
+                                        List.of(),
+                                        standardRules)));
         Response createResponse =
-                makeRequest(
-                        client(),
-                        "POST",
-                        SecurityAnalyticsPlugin.RULE_BASE_URI,
-                        Collections.singletonMap("category", randomDetectorType()),
-                        new StringEntity(rule),
-                        new BasicHeader("Content-Type", "application/json"));
-        Assert.assertEquals("Create rule failed", RestStatus.CREATED, restStatus(createResponse));
-
-        Map<String, Object> responseBody = asMap(createResponse);
-
-        String createdId = responseBody.get("_id").toString();
-        DetectorInput input =
-                new DetectorInput(
-                        "windows detector for security analytics",
-                        List.of("windows"),
-                        List.of(new DetectorRule(createdId)),
-                        getRandomPrePackagedRules().stream()
-                                .map(DetectorRule::new)
-                                .collect(Collectors.toList()));
-        Detector detector = randomDetectorWithInputs(List.of(input));
-
-        createResponse =
                 makeRequest(
                         client(),
                         "POST",
@@ -985,61 +990,111 @@ public class DetectorRestApiIT extends SecurityAnalyticsRestTestCase {
                         Collections.emptyMap(),
                         toHttpEntity(detector));
         Assert.assertEquals("Create detector failed", RestStatus.CREATED, restStatus(createResponse));
+        String detectorId = asMap(createResponse).get("_id").toString();
 
-        responseBody = asMap(createResponse);
+        // The Custom copy of the replaced Standard rule, referenced by its Content Manager id.
+        String customRuleId = "mixed-detector-custom-rule";
+        String customRuleSapId = indexCustomRuleCopy(replacedRule, customRuleId);
 
-        createdId = responseBody.get("_id").toString();
-        int createdVersion = Integer.parseInt(responseBody.get("_version").toString());
-        Assert.assertNotEquals("response is missing Id", Detector.NO_ID, createdId);
-        Assert.assertTrue("incorrect version", createdVersion > 0);
-        Assert.assertEquals(
-                "Incorrect Location header",
-                String.format(
-                        Locale.getDefault(), "%s/%s", SecurityAnalyticsPlugin.DETECTOR_BASE_URI, createdId),
-                createResponse.getHeader("Location"));
-        Assert.assertFalse(
-                ((Map<String, Object>) responseBody.get("detector")).containsKey("rule_topic_index"));
-        Assert.assertFalse(
-                ((Map<String, Object>) responseBody.get("detector")).containsKey("findings_index"));
-        Assert.assertFalse(
-                ((Map<String, Object>) responseBody.get("detector")).containsKey("alert_index"));
+        // Add the Custom rule to the detector, next to its Standard rules.
+        Detector mixed =
+                randomDetectorWithInputs(
+                        List.of(
+                                new DetectorInput(
+                                        "windows detector for security analytics",
+                                        List.of(index),
+                                        List.of(new DetectorRule(customRuleId)),
+                                        standardRules)));
+        Response updateResponse =
+                makeRequest(
+                        client(),
+                        "PUT",
+                        SecurityAnalyticsPlugin.DETECTOR_BASE_URI + "/" + detectorId,
+                        Collections.emptyMap(),
+                        toHttpEntity(mixed));
+        Assert.assertEquals("Update detector failed", RestStatus.OK, restStatus(updateResponse));
 
         String request =
                 "{\n"
                         + "   \"query\" : {\n"
                         + "     \"match\":{\n"
                         + "        \"_id\": \""
-                        + createdId
+                        + detectorId
                         + "\"\n"
                         + "     }\n"
                         + "   }\n"
                         + "}";
         List<SearchHit> hits = executeSearch(Detector.DETECTORS_INDEX, request);
-        SearchHit hit = hits.get(0);
+        Map<String, Object> stored = (Map<String, Object>) hits.get(0).getSourceAsMap().get("detector");
+        Map<String, Object> storedInput =
+                (Map<String, Object>)
+                        ((List<Map<String, Object>>) stored.get("inputs")).get(0).get("detector_input");
 
-        String detectorType =
-                (String) ((Map<String, Object>) hit.getSourceAsMap().get("detector")).get("detector_type");
+        // Each rule records where it comes from; detector_type keeps naming the findings indices.
+        List<Map<String, Object>> storedCustom =
+                (List<Map<String, Object>>) storedInput.get("custom_rules");
         Assert.assertEquals(
-                "Detector type incorrect",
-                detectorType.toLowerCase(Locale.ROOT),
-                randomDetectorType().toLowerCase(Locale.ROOT));
+                List.of(Map.of("id", customRuleId, "integration", randomDetectorType(), "space", "custom")),
+                storedCustom);
+        List<Map<String, Object>> storedStandard =
+                (List<Map<String, Object>>) storedInput.get("pre_packaged_rules");
+        Assert.assertEquals(standardRules.size(), storedStandard.size());
+        for (Map<String, Object> rule : storedStandard) {
+            Assert.assertEquals(rule.toString(), "standard", rule.get("space"));
+            Assert.assertNotNull(rule.toString(), rule.get("integration"));
+        }
+        Assert.assertEquals(
+                randomDetectorType(), stored.get("detector_type").toString().toLowerCase(Locale.ROOT));
 
-        String monitorId =
-                ((List<String>)
-                                ((Map<String, Object>) hit.getSourceAsMap().get("detector")).get("monitor_id"))
-                        .get(0);
+        String monitorId = ((List<String>) stored.get("monitor_id")).get(0);
 
         indexDoc(index, "1", randomDoc());
 
         Response executeResponse = executeAlertingMonitor(monitorId, Collections.emptyMap());
         Map<String, Object> executeResults = entityAsMap(executeResponse);
 
-        int noOfSigmaRuleMatches =
+        // One monitor runs both rule types: Standard rules by their id, the Custom one by its copy's.
+        Map<String, Object> matches =
                 ((List<Map<String, Object>>)
                                 ((Map<String, Object>) executeResults.get("input_results")).get("results"))
-                        .get(0)
-                        .size();
-        Assert.assertEquals(6, noOfSigmaRuleMatches);
+                        .get(0);
+        Assert.assertTrue(matches.keySet().toString(), matches.containsKey(customRuleSapId));
+        for (DetectorRule standardRule : standardRules) {
+            Assert.assertTrue(matches.keySet().toString(), matches.containsKey(standardRule.getId()));
+        }
+        Assert.assertEquals(prePackagedRules.size(), matches.size());
+    }
+
+    /**
+     * Stores the copy of a pre-packaged rule in the custom space, as the Content Manager stores a
+     * rule promoted to {@code custom}, and returns the id of the copy.
+     *
+     * @param prePackagedRuleId the pre-packaged rule to copy
+     * @param documentId the Content Manager id the detector references the copy by
+     */
+    @SuppressWarnings("unchecked")
+    private String indexCustomRuleCopy(String prePackagedRuleId, String documentId)
+            throws IOException {
+        String byId = "{\"query\":{\"ids\":{\"values\":[\"" + prePackagedRuleId + "\"]}}}";
+        List<SearchHit> rules = executeSearch(Rule.PRE_PACKAGED_RULES_INDEX, byId);
+        Assert.assertEquals("pre-packaged rule " + prePackagedRuleId, 1, rules.size());
+        Map<String, Object> source = rules.get(0).getSourceAsMap();
+        Map<String, Object> rule = (Map<String, Object>) source.get("rule");
+        rule.put("space", "custom");
+        rule.put("document", new HashMap<>(Map.of("id", documentId)));
+
+        if (!indexExists(Rule.CUSTOM_RULES_INDEX)) {
+            Request createIndex = new Request("PUT", Rule.CUSTOM_RULES_INDEX);
+            createIndex.setJsonEntity("{\"mappings\":" + RuleIndices.ruleMappings() + "}");
+            client().performRequest(createIndex);
+        }
+        String copyId = "copy-of-" + prePackagedRuleId;
+        Request indexCopy = new Request("PUT", Rule.CUSTOM_RULES_INDEX + "/_doc/" + copyId);
+        indexCopy.addParameter("refresh", "true");
+        indexCopy.setJsonEntity(XContentFactory.jsonBuilder().map(source).toString());
+        Response response = client().performRequest(indexCopy);
+        Assert.assertEquals(RestStatus.CREATED, restStatus(response));
+        return copyId;
     }
 
     // TODO: Disabled due to commented-out REST endpoints. Re-enable when endpoints are restored.
