@@ -133,6 +133,7 @@ import org.opensearch.securityanalytics.transport.TransportSearchDetectorAction;
 import org.opensearch.securityanalytics.transport.TransportSearchRuleAction;
 import org.opensearch.securityanalytics.transport.TransportUpdateIndexMappingsAction;
 import org.opensearch.securityanalytics.transport.TransportValidateRulesAction;
+import org.opensearch.securityanalytics.transport.WTransportAddRuleToDetectorsAction;
 import org.opensearch.securityanalytics.transport.WTransportDeleteCustomRuleAction;
 import org.opensearch.securityanalytics.transport.WTransportDeleteDetectorAction;
 import org.opensearch.securityanalytics.transport.WTransportDeleteIntegrationAction;
@@ -163,6 +164,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
 
+import com.wazuh.securityanalytics.action.WAddRuleToDetectorsAction;
 import com.wazuh.securityanalytics.action.WDeleteCustomRuleAction;
 import com.wazuh.securityanalytics.action.WDeleteDetectorAction;
 import com.wazuh.securityanalytics.action.WDeleteIntegrationAction;
@@ -549,7 +551,9 @@ public class SecurityAnalyticsPlugin extends Plugin
                 new ActionPlugin.ActionHandler<>(
                         WIndexDetectorAction.INSTANCE, WTransportIndexDetectorAction.class),
                 new ActionPlugin.ActionHandler<>(
-                        WSetDetectorEnabledAction.INSTANCE, WTransportSetDetectorEnabledAction.class));
+                        WSetDetectorEnabledAction.INSTANCE, WTransportSetDetectorEnabledAction.class),
+                new ActionPlugin.ActionHandler<>(
+                        WAddRuleToDetectorsAction.INSTANCE, WTransportAddRuleToDetectorsAction.class));
     }
 
     @Override
