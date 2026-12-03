@@ -4,11 +4,13 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#351](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/351) | Allow user detectors to combine Standard rules in `pre_packaged_rules` with Custom rules in `custom_rules`, and record the integration and space of each rule on the detector |
 
 ### Changed
 
 | Issue | Comment |
 |-------|---------|
+| [#351](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/351) | Count the Custom and Standard rules of a user detector together against `plugins.security_analytics.max_rules_per_detector` |
 
 ### Removed
 
