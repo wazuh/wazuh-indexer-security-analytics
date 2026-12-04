@@ -1427,7 +1427,7 @@ public class TransportIndexDetectorAction
                                 detector.getAlertsHistoryIndexPattern(),
                                 DetectorMonitorConfig.getRuleIndexMappingsByType(),
                                 true),
-                        this.enableDetectorWithDedicatedQueryIndices,
+                        TransportIndexDetectorAction.hasDedicatedQueryIndex(detector),
                         null,
                         PLUGIN_OWNER_FIELD);
 
@@ -1567,7 +1567,7 @@ public class TransportIndexDetectorAction
                         triggers,
                         Map.of(),
                         new DataSources(
-                                this.enableDetectorWithDedicatedQueryIndices
+                                TransportIndexDetectorAction.hasDedicatedQueryIndex(detector)
                                         ? detector.getRuleIndex() + "_chained_findings"
                                         : detector.getRuleIndex(),
                                 detector.getFindingsIndex(),
@@ -1577,7 +1577,7 @@ public class TransportIndexDetectorAction
                                 detector.getAlertsHistoryIndexPattern(),
                                 DetectorMonitorConfig.getRuleIndexMappingsByType(),
                                 true),
-                        this.enableDetectorWithDedicatedQueryIndices,
+                        TransportIndexDetectorAction.hasDedicatedQueryIndex(detector),
                         true,
                         PLUGIN_OWNER_FIELD);
 
@@ -1937,6 +1937,105 @@ public class TransportIndexDetectorAction
     }
 
     /**
+     * Whether a detector percolates against a query index of its own, rather than the one its log
+     * type shares. The monitors of such a detector find the current backing index from the alias on
+     * every run, so they follow the detector when it moves to a new query index; on a shared query
+     * index they keep the backing index they indexed their queries in.
+     *
+     * @param detector the detector, with its query index set.
+     * @return true for a dedicated query index.
+     */
+    static boolean hasDedicatedQueryIndex(Detector detector) {
+        return TransportIndexDetectorAction.isDedicatedQueryIndex(detector.getRuleIndex());
+    }
+
+    /** Whether a query index alias is the dedicated one of a detector. */
+    private static boolean isDedicatedQueryIndex(String ruleIndex) {
+        return ruleIndex != null && ruleIndex.contains("optimized");
+    }
+
+    /**
+     * The query index for a detector that is created, or that moves off the query index its log type
+     * shares: a dedicated one when the setting asks for it, or when the shared one predates the
+     * case-insensitive analysis, since the mapping of a current monitor names analysis it does not
+     * have.
+     *
+     * @param logType the log type of the detector.
+     * @return the query index alias.
+     */
+    String newRuleIndex(String logType) {
+        String shared = DetectorMonitorConfig.getRuleIndex(logType);
+        if (this.enableDetectorWithDedicatedQueryIndices
+                || DetectorMonitorConfig.predatesCaseInsensitiveMatching(
+                        this.clusterService.state().metadata(), shared)) {
+            return DetectorMonitorConfig.getRuleIndexOptimized(logType);
+        }
+        return shared;
+    }
+
+    /** Where a stored detector keeps its query index. */
+    private static final String DETECTOR_RULE_INDEX_FIELD = "rule_topic_index";
+
+    /** More detectors than a cluster holds, so that one search reads them all. */
+    private static final int MAX_DETECTORS_READ = 10000;
+
+    /** The query index of a stored detector, from its source, or null. */
+    private static Object ruleIndexOf(Map<String, Object> source) {
+        return source != null && source.get("detector") instanceof Map<?, ?> detector
+                ? detector.get(DETECTOR_RULE_INDEX_FIELD)
+                : null;
+    }
+
+    /**
+     * Deletes the query index a detector moved away from. A dedicated one is deleted at once; a
+     * shared one only when no other detector uses it any more, which happens once the last detector
+     * of the log type has moved. Best effort: a query index that is kept costs disk only.
+     *
+     * @param ruleIndex the query index alias the detector used.
+     * @param detectorId the detector that moved.
+     */
+    void deleteReplacedQueryIndex(String ruleIndex, String detectorId) {
+        if (TransportIndexDetectorAction.isDedicatedQueryIndex(ruleIndex)) {
+            this.deleteQueryIndexFamily(ruleIndex);
+            return;
+        }
+        // The query index of a detector is not mapped in the detectors index, so the detectors are read
+        // and compared here, all in one search, as RuleQueryUpgrade reads them.
+        SearchRequest request =
+                new SearchRequest(Detector.DETECTORS_INDEX)
+                        .indicesOptions(IndicesOptions.lenientExpandOpenHidden())
+                        .source(
+                                new SearchSourceBuilder()
+                                        .size(MAX_DETECTORS_READ)
+                                        .fetchSource(new String[] {"detector." + DETECTOR_RULE_INDEX_FIELD}, null)
+                                        .query(
+                                                QueryBuilders.boolQuery()
+                                                        .mustNot(QueryBuilders.idsQuery().addIds(detectorId))));
+        this.client.search(
+                request,
+                ActionListener.wrap(
+                        response -> {
+                            long users =
+                                    Arrays.stream(response.getHits().getHits())
+                                            .filter(
+                                                    hit ->
+                                                            ruleIndex.equals(
+                                                                    TransportIndexDetectorAction.ruleIndexOf(hit.getSourceAsMap())))
+                                            .count();
+                            if (users == 0) {
+                                this.deleteQueryIndexFamily(ruleIndex);
+                            } else {
+                                log.debug("Query index [{}] is kept: {} other detectors use it", ruleIndex, users);
+                            }
+                        },
+                        e ->
+                                log.warn(
+                                        "Could not tell whether other detectors use the query index [{}], kept: {}",
+                                        ruleIndex,
+                                        e.getMessage())));
+    }
+
+    /**
      * Deletes every generation of a detector query index and of its chained-findings index, once no
      * monitor uses them. Best effort: a failure is logged and the indices are left behind, which
      * costs disk only.
@@ -2162,14 +2261,9 @@ public class TransportIndexDetectorAction
                     .getDetector()
                     .setFindingsIndexPattern(DetectorMonitorConfig.getFindingsIndexPattern(ruleTopic));
 
-            if (TransportIndexDetectorAction.this.enableDetectorWithDedicatedQueryIndices) {
-                // disabling the setting after enabling it will mean delete & re-create the detector
-                this.request
-                        .getDetector()
-                        .setRuleIndex(DetectorMonitorConfig.getRuleIndexOptimized(ruleTopic));
-            } else {
-                this.request.getDetector().setRuleIndex(DetectorMonitorConfig.getRuleIndex(ruleTopic));
-            }
+            this.request
+                    .getDetector()
+                    .setRuleIndex(TransportIndexDetectorAction.this.newRuleIndex(ruleTopic));
 
             User originalContextUser = this.user;
             log.debug("user from original context is {}", originalContextUser);
@@ -2316,34 +2410,30 @@ public class TransportIndexDetectorAction
             this.request
                     .getDetector()
                     .setFindingsIndexPattern(DetectorMonitorConfig.getFindingsIndexPattern(ruleTopic));
-            if (currentDetector.getRuleIndex().contains("optimized")) {
-                if (DetectorMonitorConfig.predatesCaseInsensitiveMatching(
-                        TransportIndexDetectorAction.this.clusterService.state().metadata(),
-                        currentDetector.getRuleIndex())) {
-                    // Its analysis keeps the case and cannot change, and the mapping of a current
-                    // monitor names analysis it does not have. A new dedicated query index is created
-                    // from the current template, and the old one goes once the detector points away.
-                    this.replacedRuleIndex = currentDetector.getRuleIndex();
-                    this.request
-                            .getDetector()
-                            .setRuleIndex(DetectorMonitorConfig.getRuleIndexOptimized(ruleTopic));
-                    log.info(
-                            "Detector [{}] moves from query index [{}] to [{}]: rules now match whatever their case",
-                            currentDetector.getId(),
-                            this.replacedRuleIndex,
-                            this.request.getDetector().getRuleIndex());
-                } else {
-                    this.request.getDetector().setRuleIndex(currentDetector.getRuleIndex());
-                }
+            String currentRuleIndex = currentDetector.getRuleIndex();
+            if (DetectorMonitorConfig.predatesCaseInsensitiveMatching(
+                    TransportIndexDetectorAction.this.clusterService.state().metadata(), currentRuleIndex)) {
+                // Its analysis keeps the case and cannot change, and the mapping of a current monitor
+                // names analysis it does not have. The detector moves to a new query index of its own,
+                // created from the current template, whatever the setting: a shared query index serves
+                // the other detectors of the log type too, so it cannot be replaced for this one alone.
+                // The old one goes once no detector uses it.
+                this.replacedRuleIndex = currentRuleIndex;
+                this.request
+                        .getDetector()
+                        .setRuleIndex(DetectorMonitorConfig.getRuleIndexOptimized(ruleTopic));
+                log.info(
+                        "Detector [{}] moves from query index [{}] to [{}]: rules now match whatever their case",
+                        currentDetector.getId(),
+                        this.replacedRuleIndex,
+                        this.request.getDetector().getRuleIndex());
+            } else if (TransportIndexDetectorAction.hasDedicatedQueryIndex(currentDetector)) {
+                this.request.getDetector().setRuleIndex(currentRuleIndex);
             } else {
-                if (TransportIndexDetectorAction.this.enableDetectorWithDedicatedQueryIndices) {
-                    // disabling the setting after enabling it will mean delete & re-create the detector
-                    this.request
-                            .getDetector()
-                            .setRuleIndex(DetectorMonitorConfig.getRuleIndexOptimized(ruleTopic));
-                } else {
-                    this.request.getDetector().setRuleIndex(DetectorMonitorConfig.getRuleIndex(ruleTopic));
-                }
+                // disabling the setting after enabling it will mean delete & re-create the detector
+                this.request
+                        .getDetector()
+                        .setRuleIndex(TransportIndexDetectorAction.this.newRuleIndex(ruleTopic));
             }
             this.request.getDetector().setUser(user);
 
@@ -2834,8 +2924,8 @@ public class TransportIndexDetectorAction
                             responseDetector.setId(response.getId());
                             AsyncIndexDetectorsAction.this.logEnabledStateChange(responseDetector);
                             if (AsyncIndexDetectorsAction.this.replacedRuleIndex != null) {
-                                TransportIndexDetectorAction.this.deleteQueryIndexFamily(
-                                        AsyncIndexDetectorsAction.this.replacedRuleIndex);
+                                TransportIndexDetectorAction.this.deleteReplacedQueryIndex(
+                                        AsyncIndexDetectorsAction.this.replacedRuleIndex, response.getId());
                             }
                             AsyncIndexDetectorsAction.this.onOperation(response, responseDetector);
                         }

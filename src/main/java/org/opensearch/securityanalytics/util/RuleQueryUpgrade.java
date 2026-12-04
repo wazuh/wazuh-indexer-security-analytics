@@ -39,6 +39,7 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.xcontent.LoggingDeprecationHandler;
 import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.commons.InjectSecurity;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.query.QueryBuilders;
@@ -57,6 +58,7 @@ import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.rules.backend.OSQueryBackend;
 import org.opensearch.securityanalytics.rules.backend.QueryBackend;
 import org.opensearch.securityanalytics.rules.objects.SigmaRule;
+import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
 
@@ -68,7 +70,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
@@ -87,7 +88,7 @@ import java.util.stream.Collectors;
  * custom spaces) and the detectors outside the standard space. The standard content comes from the
  * content manager, which indexes its rules again and rebuilds its detectors when it loads them.
  *
- * <p>This runs once per node start, on the elected cluster manager, in the background:
+ * <p>This runs on the elected cluster manager, in the background, until everything is up to date:
  *
  * <ol>
  *   <li>every user rule is compiled again from its stored text, the way it was compiled when
@@ -100,7 +101,9 @@ import java.util.stream.Collectors;
  *
  * <p>Both steps are idempotent: once the rules and the detectors are current, a run reads them and
  * writes nothing. It waits until every node runs this plugin version, because a monitor rebuilt
- * with the current query index mappings cannot be read by an older node.
+ * with the current query index mappings cannot be read by an older node, and it tries again, less
+ * often each time, while a detector cannot be rebuilt. Each detector is rebuilt as its owner, so
+ * that the rebuild passes the same checks as an update by that user.
  */
 public class RuleQueryUpgrade implements ClusterStateListener {
     private static final Logger log = LogManager.getLogger(RuleQueryUpgrade.class);
@@ -111,11 +114,14 @@ public class RuleQueryUpgrade implements ClusterStateListener {
     /** How long after the cluster manager is elected the upgrade starts, so startup work settles. */
     private static final TimeValue START_DELAY = TimeValue.timeValueSeconds(30);
 
-    /** How long to wait before trying again when the cluster is not ready or a step failed. */
-    private static final TimeValue RETRY_DELAY = TimeValue.timeValueMinutes(5);
+    /**
+     * How long to wait before trying again while some nodes run another version, and after the first
+     * failed run.
+     */
+    static final TimeValue RETRY_DELAY = TimeValue.timeValueMinutes(5);
 
-    /** How many times a failed run is tried again on this node. */
-    private static final int MAX_RETRIES = 6;
+    /** The longest wait between failed runs. */
+    static final TimeValue MAX_RETRY_DELAY = TimeValue.timeValueHours(1);
 
     /** Timeout of each request the upgrade makes. */
     private static final TimeValue REQUEST_TIMEOUT = TimeValue.timeValueMinutes(2);
@@ -128,7 +134,40 @@ public class RuleQueryUpgrade implements ClusterStateListener {
     private final ThreadPool threadPool;
     private final LogTypeService logTypeService;
     private final NamedXContentRegistry xContentRegistry;
-    private final AtomicBoolean scheduled = new AtomicBoolean();
+
+    /** Guards the scheduling state below. */
+    private final Object lock = new Object();
+
+    /** The next run, or null when none is scheduled. */
+    private Scheduler.ScheduledCancellable next;
+
+    /** Whether a run is in progress. */
+    private boolean running;
+
+    /** Whether a run brought everything up to date, so that this node has nothing left to do. */
+    private boolean upToDate;
+
+    /** The failed runs so far, to wait longer before each new one. */
+    private int failedRuns;
+
+    /**
+     * The user rules whose queries changed, kept until every user detector that uses them is rebuilt:
+     * once stored, a rule compiles to its stored queries and no longer shows as changed. Only the run
+     * in progress reads and writes it.
+     */
+    private final Set<String> changedRules = new HashSet<>();
+
+    /** What a run achieved. */
+    enum Outcome {
+        /** The user rules and detectors are up to date. */
+        UP_TO_DATE,
+        /** Some nodes run another version: nothing was changed. */
+        WAITING_FOR_NODES,
+        /** A step failed, or some detectors could not be rebuilt. */
+        FAILED,
+        /** This node is no longer the cluster manager: the new one runs it. */
+        NOT_CLUSTER_MANAGER
+    }
 
     public RuleQueryUpgrade(
             Client client,
@@ -149,62 +188,111 @@ public class RuleQueryUpgrade implements ClusterStateListener {
                 || event.state().blocks().hasGlobalBlockWithLevel(ClusterBlockLevel.METADATA_WRITE)) {
             return;
         }
-        if (this.scheduled.compareAndSet(false, true)) {
-            this.schedule(START_DELAY, 0);
-        }
-    }
-
-    private void schedule(TimeValue delay, int attempt) {
-        this.threadPool.schedule(() -> this.runAttempt(attempt), delay, ThreadPool.Names.GENERIC);
-    }
-
-    private void runAttempt(int attempt) {
-        if (!this.clusterService.state().nodes().isLocalNodeElectedClusterManager()) {
-            // Another node is the cluster manager now and runs it there.
-            return;
-        }
-        boolean done;
-        try (ThreadContext.StoredContext ignored =
-                this.client.threadPool().getThreadContext().stashContext()) {
-            done = this.run();
-        } catch (Exception e) {
-            log.warn("Could not bring user rules and detectors up to date: {}", e.getMessage());
-            done = false;
-        }
-        if (!done) {
-            if (attempt < MAX_RETRIES) {
-                this.schedule(RETRY_DELAY, attempt + 1);
-            } else {
-                log.warn(
-                        "Gave up bringing user rules and detectors up to date after {} attempts; "
-                                + "the next restart of the cluster manager tries again",
-                        attempt + 1);
+        synchronized (this.lock) {
+            // Armed again whenever this node is elected and has work left: a run that finds another
+            // node elected stops without scheduling the next one.
+            if (!this.upToDate && !this.running && this.next == null) {
+                this.schedule(START_DELAY);
             }
         }
+    }
+
+    /** Schedules the next run. Called with {@link #lock} held. */
+    private void schedule(TimeValue delay) {
+        this.next = this.threadPool.schedule(this::runAttempt, delay, ThreadPool.Names.GENERIC);
+    }
+
+    private void runAttempt() {
+        synchronized (this.lock) {
+            this.next = null;
+            this.running = true;
+        }
+        Outcome outcome = Outcome.FAILED;
+        try {
+            if (!this.clusterService.state().nodes().isLocalNodeElectedClusterManager()) {
+                outcome = Outcome.NOT_CLUSTER_MANAGER;
+            } else {
+                try (ThreadContext.StoredContext ignored =
+                        this.client.threadPool().getThreadContext().stashContext()) {
+                    outcome = this.run();
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Could not bring user rules and detectors up to date: {}", e.getMessage());
+        } finally {
+            synchronized (this.lock) {
+                this.running = false;
+                this.afterRun(outcome);
+            }
+        }
+    }
+
+    /** Schedules what follows a run. Called with {@link #lock} held. */
+    private void afterRun(Outcome outcome) {
+        switch (outcome) {
+            case UP_TO_DATE:
+                this.upToDate = true;
+                break;
+            case WAITING_FOR_NODES:
+                this.schedule(RETRY_DELAY);
+                break;
+            case FAILED:
+                this.failedRuns++;
+                TimeValue delay = RuleQueryUpgrade.retryDelay(this.failedRuns);
+                log.info("Trying again to bring user rules and detectors up to date in {}", delay);
+                this.schedule(delay);
+                break;
+            case NOT_CLUSTER_MANAGER:
+                // Scheduled again by clusterChanged if this node is elected again.
+                break;
+        }
+    }
+
+    /**
+     * How long to wait after a number of failed runs: twice as long after each one, up to {@link
+     * #MAX_RETRY_DELAY}, so that a detector that cannot be rebuilt is not reported too often.
+     *
+     * @param failedRuns the failed runs so far, at least 1.
+     * @return the delay before the next run.
+     */
+    static TimeValue retryDelay(int failedRuns) {
+        long minutes = RETRY_DELAY.minutes() << Math.min(Math.max(failedRuns - 1, 0), 10);
+        return TimeValue.timeValueMinutes(Math.min(minutes, MAX_RETRY_DELAY.minutes()));
     }
 
     /**
      * Runs both steps.
      *
-     * @return false when the cluster still has nodes on another plugin version, to try again later.
+     * @return what the run achieved.
      */
-    boolean run() throws Exception {
+    Outcome run() throws Exception {
         if (!this.allNodesRunThisVersion()) {
             log.info(
                     "Waiting for every node to run this version before updating user rules and detectors");
-            return false;
+            return Outcome.WAITING_FOR_NODES;
         }
-        Set<String> changedRules = this.recompileUserRules();
-        int rebuilt = this.rebuildDetectors(changedRules);
-        if (!changedRules.isEmpty() || rebuilt > 0) {
+        Recompiled recompiled = this.recompileUserRules();
+        this.changedRules.addAll(recompiled.ruleIds());
+        Rebuilt rebuilt = this.rebuildDetectors(this.changedRules);
+        if (rebuilt.failed() > 0) {
+            log.warn(
+                    "Brought {} user rules and {} user detectors up to date with case-insensitive matching; "
+                            + "{} user detectors could not be rebuilt",
+                    recompiled.documents(),
+                    rebuilt.succeeded(),
+                    rebuilt.failed());
+            return Outcome.FAILED;
+        }
+        this.changedRules.clear();
+        if (recompiled.documents() > 0 || rebuilt.succeeded() > 0) {
             log.info(
                     "Brought {} user rules and {} user detectors up to date with case-insensitive matching",
-                    changedRules.size(),
-                    rebuilt);
+                    recompiled.documents(),
+                    rebuilt.succeeded());
         } else {
             log.debug("User rules and detectors are up to date");
         }
-        return true;
+        return Outcome.UP_TO_DATE;
     }
 
     /** Whether every node of the cluster runs the same version of this plugin as this node. */
@@ -264,13 +352,13 @@ public class RuleQueryUpgrade implements ClusterStateListener {
      * Compiles every rule of the custom rule index again, with its log type's field mappings as when
      * it was indexed, and stores the queries that changed.
      *
-     * @return the ids of the rules whose queries changed.
+     * @return how many rule documents changed, and the ids of their rules.
      */
     @SuppressWarnings("unchecked")
-    Set<String> recompileUserRules() throws Exception {
+    Recompiled recompileUserRules() throws Exception {
         String index = Rule.CUSTOM_RULES_INDEX;
         if (this.clusterService.state().metadata().index(index) == null) {
-            return Set.of();
+            return new Recompiled(0, Set.of());
         }
         SearchResponse response =
                 this.client
@@ -307,7 +395,7 @@ public class RuleQueryUpgrade implements ClusterStateListener {
             if (compiled.matches(rule)) {
                 continue;
             }
-            changed.add(hit.getId());
+            changed.addAll(RuleQueryUpgrade.ruleIds(hit.getId(), rule));
             bulk.add(new UpdateRequest(index, hit.getId()).doc(Map.of("rule", compiled.asDocument())));
         }
         if (bulk.numberOfActions() > 0) {
@@ -320,7 +408,32 @@ public class RuleQueryUpgrade implements ClusterStateListener {
                                 + bulkResponse.buildFailureMessage());
             }
         }
-        return changed;
+        return new Recompiled(bulk.numberOfActions(), changed);
+    }
+
+    /**
+     * The rule documents whose queries changed: how many, and the ids of their rules, which are their
+     * document ids and the content manager ids detectors list them by. A rule has one document in
+     * each of the draft, test and custom spaces, all with the same content manager id.
+     */
+    record Recompiled(int documents, Set<String> ruleIds) {}
+
+    /**
+     * The ids a user rule is known by: the id of its document, and the id of the content manager
+     * document it was indexed from, which is the one the custom rules of a detector list.
+     *
+     * @param documentId the id of the rule document.
+     * @param rule the rule of the document.
+     * @return the ids, without duplicates.
+     */
+    static Set<String> ruleIds(String documentId, Map<String, Object> rule) {
+        Set<String> ids = new HashSet<>();
+        ids.add(documentId);
+        if (rule.get(Rule.DOCUMENT) instanceof Map<?, ?> document
+                && document.get("id") instanceof String contentManagerId) {
+            ids.add(contentManagerId);
+        }
+        return ids;
     }
 
     private Map<String, String> fieldMappings(String category) {
@@ -386,15 +499,18 @@ public class RuleQueryUpgrade implements ClusterStateListener {
         }
     }
 
+    /** How many detectors a run rebuilt, and how many it could not. */
+    record Rebuilt(int succeeded, int failed) {}
+
     /**
      * Rebuilds, one at a time, every user detector that uses one of the changed rules or whose query
      * index predates the case-insensitive analysis.
      *
-     * @return the number of detectors rebuilt.
+     * @return how many detectors were rebuilt, and how many could not be.
      */
-    int rebuildDetectors(Set<String> changedRules) throws Exception {
+    Rebuilt rebuildDetectors(Set<String> changedRules) throws Exception {
         if (this.clusterService.state().metadata().index(Detector.DETECTORS_INDEX) == null) {
-            return 0;
+            return new Rebuilt(0, 0);
         }
         SearchResponse response =
                 this.client
@@ -409,6 +525,7 @@ public class RuleQueryUpgrade implements ClusterStateListener {
                                                         .size(MAX_DOCUMENTS)))
                         .actionGet(REQUEST_TIMEOUT);
         int rebuilt = 0;
+        int failed = 0;
         for (SearchHit hit : response.getHits().getHits()) {
             Detector detector;
             try (XContentParser parser =
@@ -422,13 +539,21 @@ public class RuleQueryUpgrade implements ClusterStateListener {
             } catch (Exception e) {
                 log.warn(
                         "Could not read detector [{}] to bring it up to date: {}", hit.getId(), e.getMessage());
+                // Not tried again: it would not read any better.
                 continue;
             }
             if (!RuleQueryUpgrade.needsRebuild(
                     detector, changedRules, this.clusterService.state().metadata())) {
                 continue;
             }
-            try {
+            // As its owner: with filter_by_backend_roles, an update without a user is refused. The
+            // detector keeps its owner either way, since an update stores the owner it had.
+            try (InjectSecurity owner =
+                    new InjectSecurity(
+                            detector.getId(),
+                            this.clusterService.getSettings(),
+                            this.client.threadPool().getThreadContext())) {
+                owner.injectUserInfo(detector.getUser());
                 this.client
                         .execute(
                                 IndexDetectorAction.INSTANCE,
@@ -440,11 +565,12 @@ public class RuleQueryUpgrade implements ClusterStateListener {
                         .actionGet(REQUEST_TIMEOUT);
                 rebuilt++;
             } catch (Exception e) {
-                // One detector must not hold back the others; it is tried again on the next start.
+                // One detector must not hold back the others; it is tried again on the next run.
                 log.warn("Could not rebuild detector [{}]: {}", detector.getId(), e.getMessage());
+                failed++;
             }
         }
-        return rebuilt;
+        return new Rebuilt(rebuilt, failed);
     }
 
     /**
