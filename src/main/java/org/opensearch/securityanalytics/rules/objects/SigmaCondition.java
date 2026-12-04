@@ -193,6 +193,16 @@ public class SigmaCondition {
      * @return the parsed condition and, when the condition has one, its aggregation.
      * @throws SigmaConditionError when the condition cannot be parsed.
      */
+    /**
+     * Tells whether the condition aggregates ({@code selection | count() > 5}), without parsing it:
+     * {@link #parsed()} reads the condition's token stream and can be called once only.
+     *
+     * @return true when the condition has an aggregation.
+     */
+    public boolean hasAggregation() {
+        return !this.aggregation.isEmpty();
+    }
+
     public Pair<ConditionItem, AggregationItem> parsed() throws SigmaConditionError {
         try {
             return this.parse();

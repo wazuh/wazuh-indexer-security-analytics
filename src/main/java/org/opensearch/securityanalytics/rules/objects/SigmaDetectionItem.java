@@ -13,10 +13,12 @@ import org.opensearch.securityanalytics.rules.exceptions.SigmaConditionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaModifierError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaRegularExpressionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaCasedModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaListModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaModifierFacade;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaValueModifier;
+import org.opensearch.securityanalytics.rules.types.SigmaExpansion;
 import org.opensearch.securityanalytics.rules.types.SigmaNull;
 import org.opensearch.securityanalytics.rules.types.SigmaString;
 import org.opensearch.securityanalytics.rules.types.SigmaType;
@@ -78,6 +80,22 @@ public class SigmaDetectionItem {
             }
             appliedModifiers.add(modifier);
         }
+        if (modifiers.contains(SigmaCasedModifier.class)) {
+            // base64, wide and windash build new strings, so a value derived after `cased` was
+            // applied would lose it. The modifier speaks for the whole detection item: mark every
+            // string it ends with.
+            SigmaDetectionItem.markCased(this.value);
+        }
+    }
+
+    private static void markCased(List<SigmaType> values) {
+        for (SigmaType value : values) {
+            if (value instanceof SigmaString) {
+                ((SigmaString) value).setCased(true);
+            } else if (value instanceof SigmaExpansion) {
+                SigmaDetectionItem.markCased(((SigmaExpansion) value).getValues());
+            }
+        }
     }
 
     public static <T> SigmaDetectionItem fromMapping(String key, Either<T, List<T>> val) throws SigmaModifierError, SigmaValueError, SigmaRegularExpressionError {
@@ -99,6 +117,12 @@ public class SigmaDetectionItem {
             } else {
                 throw new SigmaModifierError("Unknown modifier " + modId);
             }
+        }
+        if (field == null && modifiers.contains(SigmaCasedModifier.class)) {
+            // A keyword is searched in every field, and only the fields a query names with the cased
+            // sub-field keep their case in the query index.
+            throw new SigmaModifierError(
+                    "The 'cased' modifier needs a field: a keyword is matched in every field whatever its case");
         }
 
         List<T> values = new ArrayList<>();
