@@ -111,20 +111,22 @@ public class StandardRulesCompileTests extends OpenSearchTestCase {
         List<Map<String, Object>> rules = new ArrayList<>();
         try (InputStream resource = StandardRulesCompileTests.class.getResourceAsStream(RULES)) {
             Assert.assertNotNull("missing test resource " + RULES, resource);
-            BufferedReader reader =
+            // Closing the reader closes the GZIPInputStream, which releases its native Inflater.
+            try (BufferedReader reader =
                     new BufferedReader(
-                            new InputStreamReader(new GZIPInputStream(resource), StandardCharsets.UTF_8));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.isBlank()) {
-                    continue;
-                }
-                try (XContentParser parser =
-                        XContentType.JSON
-                                .xContent()
-                                .createParser(
-                                        NamedXContentRegistry.EMPTY, LoggingDeprecationHandler.INSTANCE, line)) {
-                    rules.add(parser.map());
+                            new InputStreamReader(new GZIPInputStream(resource), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.isBlank()) {
+                        continue;
+                    }
+                    try (XContentParser parser =
+                            XContentType.JSON
+                                    .xContent()
+                                    .createParser(
+                                            NamedXContentRegistry.EMPTY, LoggingDeprecationHandler.INSTANCE, line)) {
+                        rules.add(parser.map());
+                    }
                 }
             }
         }
