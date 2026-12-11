@@ -293,7 +293,7 @@ public class SecurityAnalyticsSettings {
      * correlation backlog fills. When the backlog reaches {@link
      * #EVENTS_BACKPRESSURE_HIGH_WATERMARK_PERCENT} of {@link #CORRELATION_MAX_PENDING_FINDINGS}, the
      * events indices are made read-only so no new events (and therefore no new findings) are
-     * ingested, letting the backlog drain; when it falls back to {@link
+     * ingested, letting the backlog drain; once the backlog of every node is back at {@link
      * #EVENTS_BACKPRESSURE_LOW_WATERMARK_PERCENT}, the block is lifted.
      */
     public static final Setting<Boolean> EVENTS_BACKPRESSURE_ENABLED =
@@ -318,7 +318,8 @@ public class SecurityAnalyticsSettings {
 
     /**
      * Correlation-backlog level, as a percentage of {@link #CORRELATION_MAX_PENDING_FINDINGS}, at or
-     * below which the events-index write block is lifted (reopened).
+     * below which a node no longer needs the events-index write block. The block is lifted (reopened)
+     * once no node needs it.
      */
     public static final Setting<Integer> EVENTS_BACKPRESSURE_LOW_WATERMARK_PERCENT =
             Setting.intSetting(
@@ -327,6 +328,18 @@ public class SecurityAnalyticsSettings {
                     0,
                     99,
                     Setting.Property.NodeScope,
+                    Setting.Property.Dynamic);
+
+    /**
+     * Marks an events index that the events backpressure write-blocked. The marker is set and removed
+     * in the same settings update as the write block, and only marked indices are unblocked, so a
+     * write block set by anything else stays in place.
+     */
+    public static final Setting<Boolean> EVENTS_BACKPRESSURE_BLOCK =
+            Setting.boolSetting(
+                    "index.security_analytics.events_backpressure_block",
+                    false,
+                    Setting.Property.IndexScope,
                     Setting.Property.Dynamic);
 
     /**
