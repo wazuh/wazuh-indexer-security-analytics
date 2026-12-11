@@ -19,18 +19,17 @@ package org.opensearch.securityanalytics.transport;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.index.IndexRequest;
-import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.action.support.WriteRequest;
-import org.opensearch.cluster.routing.Preference;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.search.SearchHit;
-import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.securityanalytics.action.IndexCustomLogTypeAction;
 import org.opensearch.securityanalytics.action.IndexCustomLogTypeRequest;
 import org.opensearch.securityanalytics.action.IndexCustomLogTypeResponse;
@@ -41,8 +40,11 @@ import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import com.wazuh.securityanalytics.action.WIndexIntegrationAction;
 import com.wazuh.securityanalytics.action.WIndexIntegrationRequest;
@@ -96,8 +98,10 @@ public class WTransportIndexIntegrationAction
      * configuration to the Security Analytics log type index.
      *
      * <p>A custom integration has one log type per space. In {@code draft} its {@code _id} is the
-     * integration's id; in the other spaces it is generated on creation, so an update first looks it
-     * up by {@code document.id} and space.
+     * integration's id; in {@code test} and {@code custom} it is generated on creation, so an update
+     * first looks it up by {@code document.id} and space. An update without a {@code document.id} is
+     * refused, since there is no log type it could be matched to. A standard integration's log type
+     * is indexed under the integration's id.
      *
      * <p>On success, returns a {@link WIndexIntegrationResponse} containing the integration ID,
      * version, status, and the full integration object. On failure, logs the error and notifies the
@@ -118,9 +122,17 @@ public class WTransportIndexIntegrationAction
 
         if (Objects.equals(space, "standard")) {
             this.indexStandardIntegration(integration, listener);
+        } else if (integrationId == null && request.getMethod() == RestRequest.Method.PUT) {
+            String message =
+                    String.format(
+                            Locale.ROOT,
+                            "An integration update in space [%s] needs the integration's document.id to find its log type",
+                            space);
+            log.warn(message);
+            listener.onFailure(new OpenSearchStatusException(message, RestStatus.BAD_REQUEST));
         } else if (integrationId != null && "draft".equals(space)) {
             this.indexCustomLogType(integration, integrationId, request.getMethod(), listener);
-        } else if (integrationId != null && request.getMethod() == RestRequest.Method.PUT) {
+        } else if (request.getMethod() == RestRequest.Method.PUT) {
             this.resolveAndUpdate(integration, listener);
         } else {
             this.indexCustomLogType(
@@ -132,25 +144,27 @@ public class WTransportIndexIntegrationAction
      * Updates the log type of a custom integration outside {@code draft}. That log type's {@code _id}
      * is not the integration's id, so it is looked up by {@code document.id} and space first. When
      * that space has no log type for the integration, for instance because an earlier sync failed, it
-     * is created.
+     * is created. When it has more than one, the first one found is updated and the others are
+     * reported in a warning.
      */
     private void resolveAndUpdate(
             Integration integration, ActionListener<WIndexIntegrationResponse> listener) {
         String integrationId = integration.getDocumentId();
         String space = integration.getSpace();
-        SearchRequest searchRequest =
-                new SearchRequest(LOG_TYPE_INDEX)
-                        .source(
-                                new SearchSourceBuilder()
-                                        .query(CustomLogTypeIndices.logTypeByDocumentIdAndSpace(integrationId, space))
-                                        .size(1))
-                        .preference(Preference.PRIMARY_FIRST.type());
 
         this.client.search(
-                searchRequest,
+                CustomLogTypeIndices.logTypeLookup(integrationId, space),
                 ActionListener.wrap(
                         response -> {
                             SearchHit[] hits = response.getHits().getHits();
+                            if (hits.length > 1) {
+                                log.warn(
+                                        "Integration [{}] has more than one log type in space [{}] ({}); updating [{}]",
+                                        integrationId,
+                                        space,
+                                        Arrays.stream(hits).map(SearchHit::getId).collect(Collectors.joining(", ")),
+                                        hits[0].getId());
+                            }
                             if (hits.length > 0) {
                                 this.indexCustomLogType(
                                         integration, hits[0].getId(), RestRequest.Method.PUT, listener);
@@ -218,7 +232,11 @@ public class WTransportIndexIntegrationAction
                 new ActionListener<IndexCustomLogTypeResponse>() {
                     @Override
                     public void onResponse(IndexCustomLogTypeResponse response) {
-                        log.info("Successfully indexed custom integration with id: {}", response.getId());
+                        log.info(
+                                "Indexed the log type [{}] of integration [{}] in space [{}]",
+                                response.getId(),
+                                integration.getDocumentId(),
+                                integration.getSpace());
                         listener.onResponse(
                                 new WIndexIntegrationResponse(
                                         response.getId(), response.getVersion(), response.getStatus(), integration));

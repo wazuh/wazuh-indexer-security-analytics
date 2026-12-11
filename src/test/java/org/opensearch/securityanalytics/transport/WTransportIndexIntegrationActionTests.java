@@ -18,12 +18,15 @@ package org.opensearch.securityanalytics.transport;
 
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.OpenSearchStatusException;
+import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.routing.Preference;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.query.BoolQueryBuilder;
@@ -38,6 +41,7 @@ import org.opensearch.securityanalytics.action.IndexCustomLogTypeResponse;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.RemoteTransportException;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 
@@ -45,6 +49,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -72,6 +77,7 @@ public class WTransportIndexIntegrationActionTests extends OpenSearchTestCase {
         final Client client = mock(Client.class);
         final List<SearchRequest> searches = new ArrayList<>();
         final List<IndexCustomLogTypeRequest> logTypeRequests = new ArrayList<>();
+        final List<IndexRequest> indexRequests = new ArrayList<>();
 
         @SuppressWarnings("unchecked")
         FakeClient(SearchResponse searchResponse, Exception searchFailure, Exception logTypeFailure) {
@@ -107,13 +113,27 @@ public class WTransportIndexIntegrationActionTests extends OpenSearchTestCase {
                             })
                     .when(this.client)
                     .execute(eq(IndexCustomLogTypeAction.INSTANCE), any(), any());
+            doAnswer(
+                            invocation -> {
+                                IndexRequest request = invocation.getArgument(0);
+                                this.indexRequests.add(request);
+                                invocation
+                                        .<ActionListener<IndexResponse>>getArgument(1)
+                                        .onResponse(
+                                                new IndexResponse(
+                                                        new ShardId(request.index(), "uuid", 0), request.id(), 0, 1, 1, true));
+                                return null;
+                            })
+                    .when(this.client)
+                    .index(any(IndexRequest.class), any(ActionListener.class));
         }
     }
 
-    /** The outcome the action reported to its listener. */
+    /** The outcome the action reported to its listener, and how many times it reported one. */
     private static final class Outcome {
         final AtomicReference<WIndexIntegrationResponse> response = new AtomicReference<>();
         final AtomicReference<Exception> failure = new AtomicReference<>();
+        final AtomicInteger calls = new AtomicInteger();
     }
 
     private static SearchResponse hits(String... ids) {
@@ -129,6 +149,17 @@ public class WTransportIndexIntegrationActionTests extends OpenSearchTestCase {
     }
 
     private static Outcome run(FakeClient fake, String space, RestRequest.Method method) {
+        return WTransportIndexIntegrationActionTests.run(
+                fake, space, method, WTransportIndexIntegrationActionTests.INTEGRATION_ID);
+    }
+
+    /**
+     * Runs the action on an integration of the given space and checks that it answered its listener
+     * exactly once. The fake client answers on the calling thread, so the answer is in when {@code
+     * doExecute} returns.
+     */
+    private static Outcome run(
+            FakeClient fake, String space, RestRequest.Method method, String documentId) {
         WTransportIndexIntegrationAction action =
                 new WTransportIndexIntegrationAction(
                         mock(TransportService.class), fake.client, mock(ActionFilters.class));
@@ -141,7 +172,7 @@ public class WTransportIndexIntegrationActionTests extends OpenSearchTestCase {
                         "Other",
                         space,
                         new HashMap<>(),
-                        WTransportIndexIntegrationActionTests.INTEGRATION_ID);
+                        documentId);
         Outcome outcome = new Outcome();
         action.doExecute(
                 mock(Task.class),
@@ -150,7 +181,16 @@ public class WTransportIndexIntegrationActionTests extends OpenSearchTestCase {
                         WriteRequest.RefreshPolicy.IMMEDIATE,
                         method,
                         integration),
-                ActionListener.wrap(outcome.response::set, outcome.failure::set));
+                ActionListener.wrap(
+                        response -> {
+                            outcome.calls.incrementAndGet();
+                            outcome.response.set(response);
+                        },
+                        e -> {
+                            outcome.calls.incrementAndGet();
+                            outcome.failure.set(e);
+                        }));
+        assertEquals("listener calls", 1, outcome.calls.get());
         return outcome;
     }
 
@@ -184,6 +224,7 @@ public class WTransportIndexIntegrationActionTests extends OpenSearchTestCase {
                         "space.keyword=" + space),
                 WTransportIndexIntegrationActionTests.termFilters(search));
         assertEquals(Preference.PRIMARY_FIRST.type(), search.preference());
+        assertEquals("asks for two hits, to tell duplicates", 2, search.source().size());
 
         assertEquals(1, fake.logTypeRequests.size());
         IndexCustomLogTypeRequest sent = fake.logTypeRequests.get(0);
@@ -302,5 +343,112 @@ public class WTransportIndexIntegrationActionTests extends OpenSearchTestCase {
         assertNotEquals(
                 WTransportIndexIntegrationActionTests.INTEGRATION_ID,
                 fake.logTypeRequests.get(0).getLogTypeId());
+    }
+
+    /**
+     * If a space holds two log types for one integration, the update goes to the first one found and
+     * still answers once.
+     */
+    public void testUpdateWithDuplicateLogTypesUpdatesTheFirst() {
+        FakeClient fake =
+                new FakeClient(
+                        WTransportIndexIntegrationActionTests.hits("first-log-type", "second-log-type"),
+                        null,
+                        null);
+
+        Outcome outcome =
+                WTransportIndexIntegrationActionTests.run(fake, "custom", RestRequest.Method.PUT);
+
+        assertEquals(1, fake.logTypeRequests.size());
+        assertEquals(RestRequest.Method.PUT, fake.logTypeRequests.get(0).getMethod());
+        assertEquals("first-log-type", fake.logTypeRequests.get(0).getLogTypeId());
+        assertNull(outcome.failure.get());
+    }
+
+    /** A missing log type index reported from another node is unwrapped and handled the same way. */
+    public void testUpdateWithoutTheLogTypeIndexOnAnotherNodeCreatesIt() {
+        FakeClient fake =
+                new FakeClient(
+                        null,
+                        new RemoteTransportException(
+                                "invented remote failure",
+                                new IndexNotFoundException(LogTypeService.LOG_TYPE_INDEX)),
+                        null);
+
+        Outcome outcome =
+                WTransportIndexIntegrationActionTests.run(fake, "test", RestRequest.Method.PUT);
+
+        WTransportIndexIntegrationActionTests.assertCreatesTheLogType(fake, outcome);
+    }
+
+    /** When the log type that was missing cannot be created either, the caller gets that failure. */
+    public void testFailedCreateOfAMissingLogTypeReachesTheListener() {
+        OpenSearchStatusException refused =
+                new OpenSearchStatusException("invented refusal", RestStatus.INTERNAL_SERVER_ERROR);
+        FakeClient fake = new FakeClient(WTransportIndexIntegrationActionTests.hits(), null, refused);
+
+        Outcome outcome =
+                WTransportIndexIntegrationActionTests.run(fake, "test", RestRequest.Method.PUT);
+
+        assertEquals(1, fake.logTypeRequests.size());
+        assertEquals(RestRequest.Method.POST, fake.logTypeRequests.get(0).getMethod());
+        assertNull(outcome.response.get());
+        assertSame(refused, outcome.failure.get());
+    }
+
+    /**
+     * An update without a document id has no log type to be matched to: it is refused with a 400 in
+     * every custom space, and nothing is searched or written.
+     */
+    public void testUpdateWithoutADocumentIdIsRefused() {
+        for (String space : List.of("draft", "test", "custom")) {
+            FakeClient fake = new FakeClient(null, null, null);
+
+            Outcome outcome =
+                    WTransportIndexIntegrationActionTests.run(fake, space, RestRequest.Method.PUT, null);
+
+            assertTrue(space, fake.searches.isEmpty());
+            assertTrue(space, fake.logTypeRequests.isEmpty());
+            assertNull(space, outcome.response.get());
+            assertEquals(
+                    space,
+                    RestStatus.BAD_REQUEST,
+                    ((OpenSearchStatusException) outcome.failure.get()).status());
+        }
+    }
+
+    /** A creation in draft takes the integration's id, with no lookup. */
+    public void testCreateInDraftUsesTheIntegrationId() {
+        FakeClient fake = new FakeClient(null, null, null);
+
+        WTransportIndexIntegrationActionTests.run(fake, "draft", RestRequest.Method.POST);
+
+        assertTrue(fake.searches.isEmpty());
+        assertEquals(1, fake.logTypeRequests.size());
+        assertEquals(RestRequest.Method.POST, fake.logTypeRequests.get(0).getMethod());
+        assertEquals(
+                WTransportIndexIntegrationActionTests.INTEGRATION_ID,
+                fake.logTypeRequests.get(0).getLogTypeId());
+    }
+
+    /**
+     * A standard integration is indexed directly under its id, for a creation and an update alike,
+     * without the lookup or the custom log type action.
+     */
+    public void testStandardIntegrationIsIndexedUnderItsId() {
+        for (RestRequest.Method method : List.of(RestRequest.Method.POST, RestRequest.Method.PUT)) {
+            FakeClient fake = new FakeClient(null, null, null);
+
+            Outcome outcome = WTransportIndexIntegrationActionTests.run(fake, "standard", method);
+
+            assertTrue(method.name(), fake.searches.isEmpty());
+            assertTrue(method.name(), fake.logTypeRequests.isEmpty());
+            assertEquals(method.name(), 1, fake.indexRequests.size());
+            IndexRequest sent = fake.indexRequests.get(0);
+            assertEquals(LogTypeService.LOG_TYPE_INDEX, sent.index());
+            assertEquals(WTransportIndexIntegrationActionTests.INTEGRATION_ID, sent.id());
+            assertNull(outcome.failure.get());
+            assertNotNull(outcome.response.get());
+        }
     }
 }
