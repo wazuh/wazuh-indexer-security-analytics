@@ -24,14 +24,13 @@ import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
-import org.opensearch.index.query.BoolQueryBuilder;
-import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.securityanalytics.action.DeleteCustomLogTypeAction;
 import org.opensearch.securityanalytics.action.DeleteCustomLogTypeRequest;
 import org.opensearch.securityanalytics.action.DeleteCustomLogTypeResponse;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
+import org.opensearch.securityanalytics.util.CustomLogTypeIndices;
 import org.opensearch.tasks.Task;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -45,9 +44,6 @@ public class WTransportDeleteIntegrationAction
         implements SecureTransportAction {
     private final Client client;
     private static final Logger log = LogManager.getLogger(WTransportDeleteIntegrationAction.class);
-
-    private static final String DOCUMENT_ID_FIELD = "document.id";
-    private static final String SPACE_FIELD = "space";
 
     @Inject
     public WTransportDeleteIntegrationAction(
@@ -74,12 +70,12 @@ public class WTransportDeleteIntegrationAction
 
     private void resolveAndDelete(
             WDeleteIntegrationRequest request, ActionListener<WDeleteIntegrationResponse> listener) {
-        BoolQueryBuilder query =
-                QueryBuilders.boolQuery()
-                        .must(QueryBuilders.termQuery(DOCUMENT_ID_FIELD, request.getDocumentId()))
-                        .must(QueryBuilders.termQuery(SPACE_FIELD + ".keyword", request.getSpace()));
-
-        SearchSourceBuilder searchSource = new SearchSourceBuilder().query(query).size(1);
+        SearchSourceBuilder searchSource =
+                new SearchSourceBuilder()
+                        .query(
+                                CustomLogTypeIndices.logTypeByDocumentIdAndSpace(
+                                        request.getDocumentId(), request.getSpace()))
+                        .size(1);
         SearchRequest searchRequest =
                 new SearchRequest(LogTypeService.LOG_TYPE_INDEX).source(searchSource);
 
