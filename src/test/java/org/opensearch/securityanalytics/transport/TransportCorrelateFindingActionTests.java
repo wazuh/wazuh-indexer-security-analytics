@@ -42,6 +42,7 @@ import org.opensearch.search.SearchHits;
 import org.opensearch.securityanalytics.TestHelpers;
 import org.opensearch.securityanalytics.correlation.CorrelationRulesCache;
 import org.opensearch.securityanalytics.correlation.DetectorLookupCache;
+import org.opensearch.securityanalytics.correlation.EventsWriteBlock;
 import org.opensearch.securityanalytics.correlation.LogTypeListCache;
 import org.opensearch.securityanalytics.correlation.alert.CorrelationAlertService;
 import org.opensearch.securityanalytics.correlation.alert.notifications.NotificationService;
@@ -150,6 +151,7 @@ public class TransportCorrelateFindingActionTests extends OpenSearchTestCase {
         DetectorIndices detectorIndices;
         ThreadPool threadPool;
         WazuhEnrichedFindingService enrichedFindingService;
+        EventsWriteBlock eventsWriteBlock;
         TransportCorrelateFindingAction transportAction;
     }
 
@@ -164,6 +166,7 @@ public class TransportCorrelateFindingActionTests extends OpenSearchTestCase {
         s.detectorIndices = mock(DetectorIndices.class);
         s.threadPool = mock(ThreadPool.class);
         s.enrichedFindingService = mock(WazuhEnrichedFindingService.class);
+        s.eventsWriteBlock = mock(EventsWriteBlock.class);
 
         ClusterService clusterService = mock(ClusterService.class);
         ClusterSettings clusterSettings =
@@ -216,7 +219,8 @@ public class TransportCorrelateFindingActionTests extends OpenSearchTestCase {
                         s.enrichedFindingService,
                         detectorLookupCache,
                         new LogTypeListCache(TimeValue.ZERO),
-                        new CorrelationRulesCache(TimeValue.ZERO));
+                        new CorrelationRulesCache(TimeValue.ZERO),
+                        s.eventsWriteBlock);
         return s;
     }
 
@@ -334,6 +338,32 @@ public class TransportCorrelateFindingActionTests extends OpenSearchTestCase {
         assertEquals(
                 "every finding of the burst must be enriched exactly once", burst, enriched.size());
         assertEquals(published, new HashSet<>(enriched));
+    }
+
+    /**
+     * Every change of the correlation backlog reaches the events write block: when the backlog fills
+     * and when it drains.
+     */
+    @SuppressWarnings("unchecked")
+    public void testBacklogChanges_reachTheEventsWriteBlock() throws Exception {
+        DetectorLookupCache cache = new DetectorLookupCache(TimeValue.timeValueMinutes(5));
+        cache.put("monitor-1", TestHelpers.randomDetector(List.of()));
+        TestSetup s =
+                this.buildTestSetup(
+                        TransportCorrelateFindingActionTests.singleSlotBacklogSettings(), cache);
+        when(s.detectorIndices.detectorIndexExists()).thenReturn(true);
+
+        // The first finding takes the only slot, the second fills the backlog.
+        TransportCorrelateFindingAction.AsyncCorrelateFindingAction first =
+                this.buildAsyncAction(s, "finding-1", mock(ActionListener.class));
+        first.start();
+        this.buildAsyncAction(s, "finding-2", mock(ActionListener.class)).start();
+        verify(s.eventsWriteBlock, Mockito.atLeastOnce()).onBacklog(1, 1);
+
+        // Ending the first correlation starts the waiting one and empties the backlog.
+        Mockito.clearInvocations(s.eventsWriteBlock);
+        first.onFailures(new RuntimeException("correlation search failed"));
+        verify(s.eventsWriteBlock, Mockito.atLeastOnce()).onBacklog(0, 1);
     }
 
     /**
