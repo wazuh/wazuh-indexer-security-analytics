@@ -18,23 +18,22 @@ package org.opensearch.securityanalytics.transport;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
-import org.opensearch.index.query.BoolQueryBuilder;
-import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.SearchHit;
-import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.securityanalytics.action.DeleteCustomLogTypeAction;
 import org.opensearch.securityanalytics.action.DeleteCustomLogTypeRequest;
 import org.opensearch.securityanalytics.action.DeleteCustomLogTypeResponse;
-import org.opensearch.securityanalytics.logtype.LogTypeService;
+import org.opensearch.securityanalytics.util.CustomLogTypeIndices;
 import org.opensearch.tasks.Task;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
+
+import java.util.Arrays;
+import java.util.stream.Collectors;
 
 import com.wazuh.securityanalytics.action.WDeleteIntegrationAction;
 import com.wazuh.securityanalytics.action.WDeleteIntegrationRequest;
@@ -45,9 +44,6 @@ public class WTransportDeleteIntegrationAction
         implements SecureTransportAction {
     private final Client client;
     private static final Logger log = LogManager.getLogger(WTransportDeleteIntegrationAction.class);
-
-    private static final String DOCUMENT_ID_FIELD = "document.id";
-    private static final String SPACE_FIELD = "space";
 
     @Inject
     public WTransportDeleteIntegrationAction(
@@ -74,17 +70,8 @@ public class WTransportDeleteIntegrationAction
 
     private void resolveAndDelete(
             WDeleteIntegrationRequest request, ActionListener<WDeleteIntegrationResponse> listener) {
-        BoolQueryBuilder query =
-                QueryBuilders.boolQuery()
-                        .must(QueryBuilders.termQuery(DOCUMENT_ID_FIELD, request.getDocumentId()))
-                        .must(QueryBuilders.termQuery(SPACE_FIELD + ".keyword", request.getSpace()));
-
-        SearchSourceBuilder searchSource = new SearchSourceBuilder().query(query).size(1);
-        SearchRequest searchRequest =
-                new SearchRequest(LogTypeService.LOG_TYPE_INDEX).source(searchSource);
-
         this.client.search(
-                searchRequest,
+                CustomLogTypeIndices.logTypeLookup(request.getDocumentId(), request.getSpace()),
                 new ActionListener<>() {
                     @Override
                     public void onResponse(SearchResponse searchResponse) {
@@ -105,6 +92,14 @@ public class WTransportDeleteIntegrationAction
                             return;
                         }
                         String resolvedId = hits[0].getId();
+                        if (hits.length > 1) {
+                            log.warn(
+                                    "Integration [{}] has more than one log type in space [{}] ({}); deleting [{}]",
+                                    request.getDocumentId(),
+                                    request.getSpace(),
+                                    Arrays.stream(hits).map(SearchHit::getId).collect(Collectors.joining(", ")),
+                                    resolvedId);
+                        }
                         log.info(
                                 "Resolved integration document.id [{}] space [{}] to _id [{}]",
                                 request.getDocumentId(),

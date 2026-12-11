@@ -8,13 +8,18 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.search.SearchRequest;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.health.ClusterIndexHealth;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.routing.IndexRoutingTable;
+import org.opensearch.cluster.routing.Preference;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
 import org.opensearch.transport.client.AdminClient;
 
@@ -40,6 +45,29 @@ public class CustomLogTypeIndices {
 
     public static String customLogTypeMappings() throws IOException {
         return new String(Objects.requireNonNull(CustomLogTypeIndices.class.getClassLoader().getResourceAsStream("mappings/log_type_config_mapping.json")).readAllBytes(), Charset.defaultCharset());
+    }
+
+    /**
+     * Builds the query selecting the log type of one integration within one space. Each space holds its
+     * own log type for an integration, under its own {@code _id}; {@code document.id} carries the
+     * integration's id in all of them.
+     */
+    public static QueryBuilder logTypeByDocumentIdAndSpace(String documentId, String space) {
+        return QueryBuilders.boolQuery()
+                .filter(QueryBuilders.termQuery("document.id", documentId))
+                .filter(QueryBuilders.termQuery("space.keyword", space));
+    }
+
+    /**
+     * Builds the search that finds the log type of one integration within one space, for the actions
+     * that update or delete it. It reads the primary shard first, so a log type written just before
+     * is found even if a replica has not caught up, and it asks for two hits, so a caller can tell
+     * that a space holds more than one log type for the integration.
+     */
+    public static SearchRequest logTypeLookup(String documentId, String space) {
+        return new SearchRequest(LogTypeService.LOG_TYPE_INDEX)
+                .source(new SearchSourceBuilder().query(logTypeByDocumentIdAndSpace(documentId, space)).size(2))
+                .preference(Preference.PRIMARY_FIRST.type());
     }
 
     public void initCustomLogTypeIndex(ActionListener<CreateIndexResponse> actionListener) throws IOException {
