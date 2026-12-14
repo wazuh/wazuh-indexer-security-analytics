@@ -39,6 +39,7 @@ import org.opensearch.securityanalytics.model.FieldMappingDoc;
 import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.rules.backend.OSQueryBackend;
 import org.opensearch.securityanalytics.rules.backend.QueryBackend;
+import org.opensearch.securityanalytics.rules.exceptions.CompositeSigmaErrors;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
 import org.opensearch.securityanalytics.rules.objects.SigmaRule;
 import org.opensearch.securityanalytics.util.RuleDetectorSync;
@@ -256,7 +257,13 @@ public class WTransportIndexRuleAction
 
                 this.indexRule(rule, fieldMappings);
 
-            } catch (IOException | SigmaError e) {
+            } catch (SigmaError e) {
+                // The rule's content is at fault, for example a condition that names an undefined
+                // detection: a bad request, like the errors SigmaRule.fromYaml collects.
+                CompositeSigmaErrors errors = new CompositeSigmaErrors();
+                errors.addError(e);
+                this.onFailures(errors);
+            } catch (IOException e) {
                 this.onFailures(
                         new SigmaError(
                                 "Could not process rule for log type: " + category + ". Error: " + e.getMessage()));
