@@ -173,6 +173,12 @@ public class TransportIndexDetectorAction
             "Detector must have at least one enabled rule matching its type. "
                     + "If all of its rules are disabled, enable one before saving.";
 
+    /** Error raised when a detector has no input. */
+    static final String NO_INPUTS_ERROR = "Detector must have at least one input";
+
+    /** Error raised when a detector input names no index. */
+    static final String NO_INPUT_INDICES_ERROR = "Detector input must have at least one index";
+
     static String validateSingleRuleSpace(Detector detector) {
         if (detector.getInputs().isEmpty()) {
             return null;
@@ -386,6 +392,14 @@ public class TransportIndexDetectorAction
             return;
         }
 
+        // Checked before the max-detectors lock is taken and before any asynchronous step starts, so
+        // a detector that could never be created is refused without holding the lock.
+        String inputsError = TransportIndexDetectorAction.validateDetectorInputs(request.getDetector());
+        if (inputsError != null) {
+            listener.onFailure(new OpenSearchStatusException(inputsError, RestStatus.BAD_REQUEST));
+            return;
+        }
+
         // Prevent modification of standard detectors
         // Use the flag from the request object — thread context headers don't survive
         // cross-action client.execute() calls (context is stashed by the transport layer).
@@ -470,6 +484,28 @@ public class TransportIndexDetectorAction
                 }
             }
         }
+    }
+
+    /**
+     * Returns an error message if the detector has no input or an input names no index, or {@code
+     * null} otherwise.
+     *
+     * <p>The rules of a detector are imported for its first input, against the first index of that
+     * input, so a detector without them cannot be created or updated. The parser accepts an omitted
+     * or empty {@code inputs} and {@code indices}, as it also reads stored detectors, so they are
+     * rejected here.
+     */
+    static String validateDetectorInputs(Detector detector) {
+        List<DetectorInput> inputs = detector.getInputs();
+        if (inputs == null || inputs.isEmpty()) {
+            return NO_INPUTS_ERROR;
+        }
+        for (DetectorInput input : inputs) {
+            if (input.getIndices() == null || input.getIndices().isEmpty()) {
+                return NO_INPUT_INDICES_ERROR;
+            }
+        }
+        return null;
     }
 
     /**
@@ -2134,7 +2170,8 @@ public class TransportIndexDetectorAction
             log.debug("user from original context is {}", originalContextUser);
             this.request.getDetector().setUser(originalContextUser);
 
-            if (!detector.getInputs().isEmpty()) {
+            String inputsError = TransportIndexDetectorAction.validateDetectorInputs(detector);
+            if (inputsError == null) {
                 try {
                     String spaceError = TransportIndexDetectorAction.validateSingleRuleSpace(detector);
                     if (spaceError != null) {
@@ -2147,37 +2184,44 @@ public class TransportIndexDetectorAction
                                 @Override
                                 public void onResponse(AcknowledgedResponse acknowledgedResponse) {
                                     log.debug("init rule index template ack");
-                                    AsyncIndexDetectorsAction.this.initRuleIndexAndImportRules(
-                                            AsyncIndexDetectorsAction.this.request,
-                                            new ActionListener<>() {
-                                                @Override
-                                                public void onResponse(List<IndexMonitorResponse> monitorResponses) {
-                                                    log.debug("monitors indexed");
-                                                    AsyncIndexDetectorsAction.this
-                                                            .request
-                                                            .getDetector()
-                                                            .setMonitorIds(
-                                                                    AsyncIndexDetectorsAction.this.getMonitorIds(monitorResponses));
-                                                    AsyncIndexDetectorsAction.this
-                                                            .request
-                                                            .getDetector()
-                                                            .setRuleIdMonitorIdMap(
-                                                                    AsyncIndexDetectorsAction.this.mapMonitorIds(monitorResponses));
-                                                    try {
-                                                        AsyncIndexDetectorsAction.this.indexDetector();
-                                                    } catch (Exception e) {
+                                    // The acknowledgement can come from the cluster state applier, which only logs
+                                    // what a listener throws. Fail the request instead of leaving it unanswered.
+                                    try {
+                                        AsyncIndexDetectorsAction.this.initRuleIndexAndImportRules(
+                                                AsyncIndexDetectorsAction.this.request,
+                                                new ActionListener<>() {
+                                                    @Override
+                                                    public void onResponse(List<IndexMonitorResponse> monitorResponses) {
+                                                        log.debug("monitors indexed");
+                                                        AsyncIndexDetectorsAction.this
+                                                                .request
+                                                                .getDetector()
+                                                                .setMonitorIds(
+                                                                        AsyncIndexDetectorsAction.this.getMonitorIds(monitorResponses));
+                                                        AsyncIndexDetectorsAction.this
+                                                                .request
+                                                                .getDetector()
+                                                                .setRuleIdMonitorIdMap(
+                                                                        AsyncIndexDetectorsAction.this.mapMonitorIds(monitorResponses));
+                                                        try {
+                                                            AsyncIndexDetectorsAction.this.indexDetector();
+                                                        } catch (Exception e) {
+                                                            TransportIndexDetectorAction.this.logger.debug(
+                                                                    "create detector failed", e);
+                                                            AsyncIndexDetectorsAction.this.onFailures(e);
+                                                        }
+                                                    }
+
+                                                    @Override
+                                                    public void onFailure(Exception e) {
                                                         TransportIndexDetectorAction.this.logger.debug(
-                                                                "create detector failed", e);
+                                                                "import rules failed", e);
                                                         AsyncIndexDetectorsAction.this.onFailures(e);
                                                     }
-                                                }
-
-                                                @Override
-                                                public void onFailure(Exception e) {
-                                                    TransportIndexDetectorAction.this.logger.debug("import rules failed", e);
-                                                    AsyncIndexDetectorsAction.this.onFailures(e);
-                                                }
-                                            });
+                                                });
+                                    } catch (Exception e) {
+                                        AsyncIndexDetectorsAction.this.onFailures(e);
+                                    }
                                 }
 
                                 @Override
@@ -2190,6 +2234,10 @@ public class TransportIndexDetectorAction
                     TransportIndexDetectorAction.this.logger.debug("init rules index failed", e);
                     this.onFailures(e);
                 }
+            } else {
+                // doExecute refuses such a detector before it gets here. Answer anyway, so a path
+                // that skips that check does not leave the request without a response.
+                this.onFailures(new OpenSearchStatusException(inputsError, RestStatus.BAD_REQUEST));
             }
         }
 
@@ -2289,7 +2337,8 @@ public class TransportIndexDetectorAction
             }
             this.request.getDetector().setUser(user);
 
-            if (!detector.getInputs().isEmpty()) {
+            String inputsError = TransportIndexDetectorAction.validateDetectorInputs(detector);
+            if (inputsError == null) {
                 try {
                     String spaceError = TransportIndexDetectorAction.validateSingleRuleSpace(detector);
                     if (spaceError != null) {
@@ -2300,33 +2349,39 @@ public class TransportIndexDetectorAction
                             new ActionListener<>() {
                                 @Override
                                 public void onResponse(AcknowledgedResponse acknowledgedResponse) {
-                                    AsyncIndexDetectorsAction.this.initRuleIndexAndImportRules(
-                                            AsyncIndexDetectorsAction.this.request,
-                                            new ActionListener<>() {
-                                                @Override
-                                                public void onResponse(List<IndexMonitorResponse> monitorResponses) {
-                                                    AsyncIndexDetectorsAction.this
-                                                            .request
-                                                            .getDetector()
-                                                            .setMonitorIds(
-                                                                    AsyncIndexDetectorsAction.this.getMonitorIds(monitorResponses));
-                                                    AsyncIndexDetectorsAction.this
-                                                            .request
-                                                            .getDetector()
-                                                            .setRuleIdMonitorIdMap(
-                                                                    AsyncIndexDetectorsAction.this.mapMonitorIds(monitorResponses));
-                                                    try {
-                                                        AsyncIndexDetectorsAction.this.indexDetector();
-                                                    } catch (Exception e) {
+                                    // The acknowledgement can come from the cluster state applier, which only logs
+                                    // what a listener throws. Fail the request instead of leaving it unanswered.
+                                    try {
+                                        AsyncIndexDetectorsAction.this.initRuleIndexAndImportRules(
+                                                AsyncIndexDetectorsAction.this.request,
+                                                new ActionListener<>() {
+                                                    @Override
+                                                    public void onResponse(List<IndexMonitorResponse> monitorResponses) {
+                                                        AsyncIndexDetectorsAction.this
+                                                                .request
+                                                                .getDetector()
+                                                                .setMonitorIds(
+                                                                        AsyncIndexDetectorsAction.this.getMonitorIds(monitorResponses));
+                                                        AsyncIndexDetectorsAction.this
+                                                                .request
+                                                                .getDetector()
+                                                                .setRuleIdMonitorIdMap(
+                                                                        AsyncIndexDetectorsAction.this.mapMonitorIds(monitorResponses));
+                                                        try {
+                                                            AsyncIndexDetectorsAction.this.indexDetector();
+                                                        } catch (Exception e) {
+                                                            AsyncIndexDetectorsAction.this.onFailures(e);
+                                                        }
+                                                    }
+
+                                                    @Override
+                                                    public void onFailure(Exception e) {
                                                         AsyncIndexDetectorsAction.this.onFailures(e);
                                                     }
-                                                }
-
-                                                @Override
-                                                public void onFailure(Exception e) {
-                                                    AsyncIndexDetectorsAction.this.onFailures(e);
-                                                }
-                                            });
+                                                });
+                                    } catch (Exception e) {
+                                        AsyncIndexDetectorsAction.this.onFailures(e);
+                                    }
                                 }
 
                                 @Override
@@ -2337,6 +2392,10 @@ public class TransportIndexDetectorAction
                 } catch (Exception e) {
                     this.onFailures(e);
                 }
+            } else {
+                // doExecute refuses such a detector before it gets here. Answer anyway, so a path
+                // that skips that check does not leave the request without a response.
+                this.onFailures(new OpenSearchStatusException(inputsError, RestStatus.BAD_REQUEST));
             }
         }
 
