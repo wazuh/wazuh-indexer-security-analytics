@@ -117,6 +117,7 @@ public class SigmaRuleDateTests extends OpenSearchTestCase {
         SigmaRule rule = parsed("    date: 2026-01-02\n");
 
         Assert.assertEquals(Date.from(Instant.parse("2026-01-02T00:00:00Z")), rule.getDate());
+        Assert.assertEquals("2026-01-02T00:00:00Z", rule.getMetadata().getDate());
     }
 
     /** A value in none of the accepted formats is reported as a date error, not left unparsed. */
@@ -128,6 +129,15 @@ public class SigmaRuleDateTests extends OpenSearchTestCase {
         SigmaError error = rule.getErrors().getErrors().get(0);
         Assert.assertTrue(error instanceof SigmaDateError);
         Assert.assertTrue(error.getMessage(), error.getMessage().contains("Rule date zzz is invalid"));
+    }
+
+    /** A value that matches a pattern but is not a real date is reported too. */
+    public void testImpossibleDateIsReported() {
+        SigmaRule rule = SigmaRule.fromYaml(ruleYaml("    date: '2017/02/30'\n"), true);
+
+        Assert.assertNull(rule.getDate());
+        Assert.assertEquals(1, rule.getErrors().getErrors().size());
+        Assert.assertTrue(rule.getErrors().getErrors().get(0) instanceof SigmaDateError);
     }
 
     /** A rule without a date is valid and builds a document with no date. */
