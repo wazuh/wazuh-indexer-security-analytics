@@ -1,0 +1,121 @@
+/*
+ * Copyright (C) 2026, Wazuh Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+package org.opensearch.securityanalytics.transport;
+
+import org.opensearch.OpenSearchException;
+import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.PlainActionFuture;
+import org.opensearch.action.support.WriteRequest;
+import org.opensearch.core.rest.RestStatus;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
+import org.opensearch.rest.RestRequest;
+import org.opensearch.securityanalytics.logtype.LogTypeService;
+import org.opensearch.securityanalytics.util.RuleIndices;
+import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
+import org.opensearch.transport.client.Client;
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Before;
+
+import java.util.Collections;
+import java.util.concurrent.TimeUnit;
+
+import com.wazuh.securityanalytics.action.WIndexRuleRequest;
+import com.wazuh.securityanalytics.action.WIndexRuleResponse;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/** A rule refused for its content answers a bad request, never an internal server error. */
+public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
+
+    private ThreadPool threadPool;
+
+    private WTransportIndexRuleAction action;
+
+    @Before
+    public void setUpAction() {
+        this.threadPool = new TestThreadPool(this.getTestName());
+        RuleIndices ruleIndices = mock(RuleIndices.class);
+        when(ruleIndices.getThreadPool()).thenReturn(this.threadPool);
+        when(ruleIndices.ruleIndexExists(true)).thenReturn(true);
+        this.action =
+                new WTransportIndexRuleAction(
+                        mock(TransportService.class),
+                        mock(Client.class),
+                        new ActionFilters(Collections.emptySet()),
+                        mock(LogTypeService.class),
+                        ruleIndices,
+                        NamedXContentRegistry.EMPTY);
+    }
+
+    @After
+    public void tearDownThreadPool() {
+        ThreadPool.terminate(this.threadPool, 10, TimeUnit.SECONDS);
+    }
+
+    private OpenSearchException failure(String condition) {
+        String rule =
+                "title: refused rule\n"
+                        + "id: 7d3c2b1a-4e5f-4a6b-9c8d-1e2f3a4b5c6d\n"
+                        + "status: test\n"
+                        + "level: low\n"
+                        + "logsource:\n"
+                        + "  product: test\n"
+                        + "detection:\n"
+                        + "  sel:\n"
+                        + "    event.action: login\n"
+                        + "  condition: '"
+                        + condition
+                        + "'\n";
+        WIndexRuleRequest request =
+                new WIndexRuleRequest(
+                        "rule-id",
+                        WriteRequest.RefreshPolicy.IMMEDIATE,
+                        "test",
+                        RestRequest.Method.POST,
+                        rule,
+                        false,
+                        "document-id",
+                        "draft");
+        PlainActionFuture<WIndexRuleResponse> future = new PlainActionFuture<>();
+        this.action.doExecute(null, request, future);
+        return Assert.assertThrows(
+                OpenSearchException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+    }
+
+    public void testMalformedConditionAnswersBadRequest() {
+        OpenSearchException e = this.failure("sel and not");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("SigmaConditionError"));
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("Sigma condition 'sel and not' is not valid"));
+    }
+
+    public void testUndefinedDetectionAnswersBadRequest() {
+        // Only the conversion finds this one: the rule itself reads without errors.
+        OpenSearchException e = this.failure("sel and missing");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("Detection 'missing' not defined in detections"));
+    }
+}

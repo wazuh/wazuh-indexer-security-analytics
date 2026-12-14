@@ -17,6 +17,7 @@
 package org.opensearch.securityanalytics.rules.objects;
 
 import org.apache.commons.lang3.tuple.Pair;
+import org.opensearch.securityanalytics.rules.aggregation.AggregationItem;
 import org.opensearch.securityanalytics.rules.condition.ConditionAND;
 import org.opensearch.securityanalytics.rules.condition.ConditionItem;
 import org.opensearch.securityanalytics.rules.condition.ConditionNOT;
@@ -27,7 +28,9 @@ import org.opensearch.securityanalytics.rules.exceptions.SigmaModifierError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaRegularExpressionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
 import org.opensearch.test.OpenSearchTestCase;
+import org.junit.Assert;
 
+import java.util.List;
 import java.util.Map;
 
 public class SigmaConditionTests extends OpenSearchTestCase {
@@ -273,5 +276,116 @@ public class SigmaConditionTests extends OpenSearchTestCase {
         SigmaCondition condition = new SigmaCondition("sel1 and sel2", overflowing);
         SigmaConditionError e = assertThrows(SigmaConditionError.class, condition::parsed);
         assertTrue(e.getMessage(), e.getMessage().contains("too deeply nested"));
+    }
+
+    // --- Syntax errors ---
+
+    public void testMalformedConditionsAreRefusedWhenRead() {
+        // Each of these used to be recovered from by the parser: an incomplete expression became an
+        // empty node and a NullPointerException later, and extra text was silently dropped.
+        List<String> malformed =
+                List.of(
+                        "sel1 and not",
+                        "sel1 and",
+                        "sel1 or",
+                        "not",
+                        "and sel1",
+                        "",
+                        "   ",
+                        "( sel1",
+                        "(sel1 or sel2",
+                        "sel1 )",
+                        "sel1 sel2",
+                        "sel1 and sel2 sel1",
+                        "sel1 and and sel2",
+                        "sel1 & sel2",
+                        "1 of");
+        for (String condition : malformed) {
+            SigmaConditionError e =
+                    Assert.assertThrows(
+                            condition,
+                            SigmaConditionError.class,
+                            () -> SigmaConditionTests.parse(condition, "sel1", "sel2"));
+            Assert.assertTrue(
+                    e.getMessage(),
+                    e.getMessage().startsWith("Sigma condition '" + condition + "' is not valid: line 1:"));
+        }
+    }
+
+    public void testSyntaxErrorNamesThePositionAndQuotesTheConditionAsWritten() throws Exception {
+        SigmaDetections dets = SigmaConditionTests.detections("sel1", "sel2");
+        SigmaConditionError e =
+                Assert.assertThrows(
+                        SigmaConditionError.class, () -> new SigmaCondition("sel1 AND NOT", dets));
+        Assert.assertTrue(
+                e.getMessage(),
+                e.getMessage()
+                        .startsWith(
+                                "Sigma condition 'sel1 AND NOT' is not valid: line 1:12 mismatched input '<EOF>'"));
+    }
+
+    public void testMalformedAggregationsAreRefusedWhenRead() {
+        List<String> malformed =
+                List.of(
+                        "sel1 | count( >",
+                        "sel1 | count(field) > 5 junk",
+                        "sel1 | count(field) > 5 | count(field) > 6",
+                        "sel1 | ");
+        for (String condition : malformed) {
+            SigmaConditionError e =
+                    Assert.assertThrows(
+                            condition,
+                            SigmaConditionError.class,
+                            () -> SigmaConditionTests.parse(condition, "sel1"));
+            Assert.assertTrue(e.getMessage(), e.getMessage().startsWith("Sigma aggregation '"));
+        }
+    }
+
+    public void testValidAggregationIsParsed() throws Exception {
+        SigmaDetections dets = SigmaConditionTests.detections("sel1");
+        AggregationItem aggregation =
+                new SigmaCondition("sel1 | count(field) by host > 5", dets).parsed().getRight();
+        Assert.assertEquals("count", aggregation.getAggFunction());
+        Assert.assertEquals("field", aggregation.getAggField());
+        Assert.assertEquals("host", aggregation.getGroupByField());
+        Assert.assertEquals(">", aggregation.getCompOperator());
+        Assert.assertEquals(5.0, aggregation.getThreshold(), 0.0);
+    }
+
+    // --- Identifiers ---
+
+    public void testParenthesizedLoneIdentifierIsParsed() throws Exception {
+        Assert.assertNotNull(SigmaConditionTests.parse("(sel1)", "sel1"));
+        Assert.assertNotNull(SigmaConditionTests.parse("( 1 of sel* )", "sel1", "sel2"));
+    }
+
+    public void testHyphenatedIdentifiersAreParsed() throws Exception {
+        Assert.assertNotNull(SigmaConditionTests.parse("sel-1", "sel-1"));
+        ConditionItem item = SigmaConditionTests.parse("sel-1 and not sel2", "sel-1", "sel2");
+        Assert.assertSame(ConditionAND.class, item.getClass());
+    }
+
+    public void testUndefinedDetectionInsideAnExpressionIsAConditionError() {
+        for (String condition : List.of("sel1 and missing", "missing or sel1", "not missing")) {
+            SigmaConditionError e =
+                    Assert.assertThrows(
+                            condition,
+                            SigmaConditionError.class,
+                            () -> SigmaConditionTests.parse(condition, "sel1"));
+            Assert.assertTrue(
+                    e.getMessage(), e.getMessage().contains("Detection 'missing' not defined in detections"));
+        }
+    }
+
+    // --- Repeated parses ---
+
+    public void testConditionCanBeParsedMoreThanOnce() throws Exception {
+        SigmaDetections dets = SigmaConditionTests.detections("sel1", "sel2");
+        SigmaCondition condition = new SigmaCondition("sel1 and not sel2 | count(field) > 1", dets);
+        for (int i = 0; i < 2; i++) {
+            Pair<ConditionItem, AggregationItem> parsed = condition.parsed();
+            Assert.assertSame(ConditionAND.class, parsed.getLeft().getClass());
+            Assert.assertEquals("count", parsed.getRight().getAggFunction());
+        }
     }
 }
