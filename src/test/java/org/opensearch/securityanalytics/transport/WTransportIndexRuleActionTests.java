@@ -72,6 +72,11 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
     }
 
     private OpenSearchException failure(String condition) {
+        return this.failureWithDetection(
+                "  sel:\n" + "    event.action: login\n" + "  condition: '" + condition + "'\n");
+    }
+
+    private OpenSearchException failureWithDetection(String detection) {
         String rule =
                 "title: refused rule\n"
                         + "id: 7d3c2b1a-4e5f-4a6b-9c8d-1e2f3a4b5c6d\n"
@@ -80,11 +85,7 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
                         + "logsource:\n"
                         + "  product: test\n"
                         + "detection:\n"
-                        + "  sel:\n"
-                        + "    event.action: login\n"
-                        + "  condition: '"
-                        + condition
-                        + "'\n";
+                        + detection;
         WIndexRuleRequest request =
                 new WIndexRuleRequest(
                         "rule-id",
@@ -117,5 +118,24 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("Detection 'missing' not defined in detections"));
+    }
+
+    public void testUndefinedLoneDetectionAnswersBadRequest() {
+        // A lone name is resolved on its own, not by the visitor: it answered 500 too.
+        OpenSearchException e = this.failure("missing");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("Detection 'missing' not defined in detections"));
+    }
+
+    public void testEmptyKeywordListAnswersBadRequest() {
+        // Only the conversion finds this one too: the rule itself reads without errors.
+        OpenSearchException e =
+                this.failureWithDetection("  keywords: []\n" + "  condition: keywords\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("Null value must be bound to a field"));
     }
 }
