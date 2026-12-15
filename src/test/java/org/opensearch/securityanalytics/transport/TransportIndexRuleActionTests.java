@@ -1,0 +1,180 @@
+/*
+ * Copyright (C) 2026, Wazuh Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+package org.opensearch.securityanalytics.transport;
+
+import org.opensearch.OpenSearchException;
+import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.PlainActionFuture;
+import org.opensearch.action.support.WriteRequest;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
+import org.opensearch.rest.RestRequest;
+import org.opensearch.securityanalytics.action.IndexRuleRequest;
+import org.opensearch.securityanalytics.action.IndexRuleResponse;
+import org.opensearch.securityanalytics.logtype.LogTypeService;
+import org.opensearch.securityanalytics.util.DetectorIndices;
+import org.opensearch.securityanalytics.util.IndexUtils;
+import org.opensearch.securityanalytics.util.RuleIndices;
+import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
+import org.opensearch.transport.client.Client;
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Before;
+
+import java.util.Collections;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * A custom rule (draft, test or custom space) refused for its content answers a bad request, never
+ * an internal server error.
+ */
+public class TransportIndexRuleActionTests extends OpenSearchTestCase {
+
+    private ThreadPool threadPool;
+
+    private Boolean customRuleIndexUpdated;
+
+    private TransportIndexRuleAction action;
+
+    @Before
+    public void setUpAction() {
+        this.threadPool = new TestThreadPool(this.getTestName());
+        // Skips the mapping update the first custom rule of a node triggers.
+        this.customRuleIndexUpdated = IndexUtils.customRuleIndexUpdated;
+        IndexUtils.customRuleIndexUpdated = true;
+
+        LogTypeService logTypeService = mock(LogTypeService.class);
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Boolean> listener = invocation.getArgument(1);
+                            listener.onResponse(true);
+                            return null;
+                        })
+                .when(logTypeService)
+                .doesLogTypeExist(anyString(), any());
+        doAnswer(
+                        invocation -> {
+                            ActionListener<Map<String, String>> listener = invocation.getArgument(1);
+                            listener.onResponse(Collections.emptyMap());
+                            return null;
+                        })
+                .when(logTypeService)
+                .getRuleFieldMappings(anyString(), any());
+        RuleIndices ruleIndices = mock(RuleIndices.class);
+        when(ruleIndices.getThreadPool()).thenReturn(this.threadPool);
+        when(ruleIndices.ruleIndexExists(false)).thenReturn(true);
+
+        this.action =
+                new TransportIndexRuleAction(
+                        mock(TransportService.class),
+                        mock(Client.class),
+                        new ActionFilters(Collections.emptySet()),
+                        mock(ClusterService.class),
+                        mock(DetectorIndices.class),
+                        ruleIndices,
+                        NamedXContentRegistry.EMPTY,
+                        logTypeService,
+                        Settings.EMPTY);
+    }
+
+    @After
+    public void tearDownAction() {
+        IndexUtils.customRuleIndexUpdated = this.customRuleIndexUpdated;
+        ThreadPool.terminate(this.threadPool, 10, TimeUnit.SECONDS);
+    }
+
+    private OpenSearchException failure(String condition) {
+        return this.failureWithDetection(
+                "  sel:\n" + "    event.action: login\n" + "  condition: '" + condition + "'\n");
+    }
+
+    private OpenSearchException failureWithDetection(String detection) {
+        String rule =
+                "title: refused rule\n"
+                        + "id: 3b9e1c7d-2a4f-4d6e-8f1a-5c7b9d2e4f6a\n"
+                        + "status: test\n"
+                        + "level: low\n"
+                        + "logsource:\n"
+                        + "  product: test\n"
+                        + "detection:\n"
+                        + detection;
+        IndexRuleRequest request =
+                new IndexRuleRequest(
+                        "rule-id",
+                        WriteRequest.RefreshPolicy.IMMEDIATE,
+                        "test",
+                        RestRequest.Method.POST,
+                        rule,
+                        true,
+                        "document-id",
+                        "draft");
+        PlainActionFuture<IndexRuleResponse> future = new PlainActionFuture<>();
+        this.action.doExecute(null, request, future);
+        return Assert.assertThrows(
+                OpenSearchException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+    }
+
+    public void testMalformedConditionAnswersBadRequest() {
+        OpenSearchException e = this.failure("sel and not");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("SigmaConditionError"));
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("Sigma condition 'sel and not' is not valid"));
+    }
+
+    public void testUndefinedDetectionAnswersBadRequest() {
+        // Only the conversion finds this one: the rule itself reads without errors.
+        OpenSearchException e = this.failure("sel and missing");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("Detection 'missing' not defined in detections"));
+    }
+
+    public void testUndefinedLoneDetectionAnswersBadRequest() {
+        // A lone name is resolved on its own, not by the visitor: it answered 500 too.
+        OpenSearchException e = this.failure("missing");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("Detection 'missing' not defined in detections"));
+    }
+
+    public void testEmptyKeywordListAnswersBadRequest() {
+        // Only the conversion finds this one too: the rule itself reads without errors.
+        OpenSearchException e =
+                this.failureWithDetection("  keywords: []\n" + "  condition: keywords\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("Null value must be bound to a field"));
+    }
+}
