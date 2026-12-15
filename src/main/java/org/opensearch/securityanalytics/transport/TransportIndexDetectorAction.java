@@ -164,14 +164,40 @@ public class TransportIndexDetectorAction
     /** Lock ID guarding the {@code max_detectors} limit-check-then-create sequence. */
     private static final String MAX_DETECTORS_LOCK_ID = "security-analytics-max-detectors";
 
+    /** Space of the rules a detector references in {@code pre_packaged_rules}. */
+    private static final String STANDARD_SPACE = "standard";
+
+    /** Space of the rules a detector references in {@code custom_rules}. */
+    private static final String CUSTOM_SPACE = "custom";
+
     /**
      * Error raised when a detector resolves to zero monitors because it has no compatible rules.
-     * Raised on create and on update alike, so the wording states the requirement rather than the
-     * operation, and points at the most frequent cause, every rule of the detector being disabled.
+     * Raised on create and on an update that leaves the detector running, so the wording states the
+     * requirement rather than the operation, and points at the most frequent cause, every rule of the
+     * detector being disabled. An update that stops the detector is not refused, see {@link
+     * #mayStoreWithoutMonitors}.
      */
     static final String NO_COMPATIBLE_RULES_ERROR =
             "Detector must have at least one enabled rule matching its type. "
                     + "If all of its rules are disabled, enable one before saving.";
+
+    /**
+     * Whether a detector that resolves to zero monitors may still be stored, instead of being refused
+     * with {@link #NO_COMPATIBLE_RULES_ERROR}.
+     *
+     * <p>Only an update that stops the detector qualifies. A detector whose rules are all disabled
+     * loses its monitors but keeps running, and every later update builds its monitors from scratch:
+     * refusing an update that stops it would leave the user no way to stop it but deleting it. A
+     * stopped detector without monitors runs nothing, and gets its monitors back once one of its rules
+     * is enabled again. Creating a detector, or keeping one running, still needs an enabled rule.
+     *
+     * @param method the method of the request storing the detector.
+     * @param detector the detector being stored.
+     * @return true if the detector may be stored without monitors.
+     */
+    static boolean mayStoreWithoutMonitors(Method method, Detector detector) {
+        return method == Method.PUT && !detector.getEnabled();
+    }
 
     /** Error raised when a detector has no input. */
     static final String NO_INPUTS_ERROR = "Detector must have at least one input";
@@ -179,8 +205,22 @@ public class TransportIndexDetectorAction
     /** Error raised when a detector input names no index. */
     static final String NO_INPUT_INDICES_ERROR = "Detector input must have at least one index";
 
+    /**
+     * Returns the error of a standard detector that holds both pre-packaged and custom rules, or
+     * {@code null}.
+     *
+     * <p>Only the standard detectors the Content Manager provisions from CTI content are limited to
+     * one space: they hold the rules of their integration and users may only enable or disable them.
+     * A user detector ({@code source: custom}) may combine Standard rules in {@code
+     * pre_packaged_rules} with Custom rules in {@code custom_rules}, so that one detector can run an
+     * integration's Standard rules next to a Custom replacement of one of them. Both lists are
+     * resolved separately and compiled into the detector's single monitor.
+     *
+     * @param detector the detector to store
+     * @return the error message, or {@code null} when the detector may be stored
+     */
     static String validateSingleRuleSpace(Detector detector) {
-        if (detector.getInputs().isEmpty()) {
+        if (detector.getInputs().isEmpty() || !detector.isStandardDetector()) {
             return null;
         }
         DetectorInput input = detector.getInputs().get(0);
@@ -220,6 +260,31 @@ public class TransportIndexDetectorAction
         } catch (Exception e) {
             return true;
         }
+    }
+
+    /**
+     * Returns a detector's rule references with the origin of each rule: the integration it belongs
+     * to (the rule's category) and its space. A reference whose rule was not found keeps only its id,
+     * so a value sent by the client is never stored.
+     *
+     * @param references the rule references of one detector input list
+     * @param rulesById the rules found for that list, keyed by the id the detector references them by
+     * @param defaultSpace the space to record for a found rule that carries none
+     * @return the references, in the same order, with their origin
+     */
+    static List<DetectorRule> withRuleOrigins(
+            List<DetectorRule> references, Map<String, Rule> rulesById, String defaultSpace) {
+        List<DetectorRule> withOrigin = new ArrayList<>(references.size());
+        for (DetectorRule reference : references) {
+            Rule rule = rulesById.get(reference.getId());
+            if (rule == null) {
+                withOrigin.add(new DetectorRule(reference.getId()));
+            } else {
+                String space = rule.getSpace() != null ? rule.getSpace() : defaultSpace;
+                withOrigin.add(new DetectorRule(reference.getId(), rule.getCategory(), space));
+            }
+        }
+        return withOrigin;
     }
 
     /**
@@ -665,10 +730,13 @@ public class TransportIndexDetectorAction
     /**
      * Returns an error message if any detector input exceeds the maximum allowed rule count, or
      * {@code null} if all inputs are within the limit.
+     *
+     * <p>An input's rule count is its custom rules plus its pre-packaged rules: a user detector may
+     * hold both, and every one of them is compiled into the detector's monitor.
      */
     static String validateRuleCount(Detector detector, int maxRulesPerDetector) {
         for (DetectorInput input : detector.getInputs()) {
-            int ruleCount = Math.max(input.getCustomRules().size(), input.getPrePackagedRules().size());
+            int ruleCount = input.getCustomRules().size() + input.getPrePackagedRules().size();
             if (ruleCount > maxRulesPerDetector) {
                 return String.format(
                         Locale.ROOT,
@@ -772,7 +840,8 @@ public class TransportIndexDetectorAction
             Detector detector,
             ActionListener<List<IndexMonitorResponse>> listener,
             WriteRequest.RefreshPolicy refreshPolicy,
-            List<String> queryFieldNames) {
+            List<String> queryFieldNames,
+            boolean allowNoMonitors) {
         List<Pair<String, Rule>> docLevelRules =
                 rulesById.stream()
                         .filter(it -> !it.getRight().isAggregationRule())
@@ -874,8 +943,12 @@ public class TransportIndexDetectorAction
                                         },
                                         listener::onFailure);
                             } else {
-                                // Failure if detector doesn't have any monitor
+                                // Failure if detector doesn't have any monitor, unless it is being stopped
                                 if (monitorRequests.isEmpty()) {
+                                    if (allowNoMonitors) {
+                                        listener.onResponse(Collections.emptyList());
+                                        return;
+                                    }
                                     listener.onFailure(
                                             new OpenSearchStatusException(
                                                     NO_COMPATIBLE_RULES_ERROR, RestStatus.BAD_REQUEST));
@@ -2604,6 +2677,13 @@ public class TransportIndexDetectorAction
 
                                     queries.add(Pair.of(id, rule));
                                 }
+                                // Pre-packaged rules are referenced by their _id, which is their Content
+                                // Manager id.
+                                Map<String, Rule> prePackagedById = new HashMap<>();
+                                queries.forEach(query -> prePackagedById.put(query.getKey(), query.getValue()));
+                                detectorInput.setPrePackagedRules(
+                                        TransportIndexDetectorAction.withRuleOrigins(
+                                                detectorInput.getPrePackagedRules(), prePackagedById, STANDARD_SPACE));
 
                                 if (TransportIndexDetectorAction.this.ruleIndices.ruleIndexExists(false)) {
                                     AsyncIndexDetectorsAction.this.importCustomRules(
@@ -2701,7 +2781,9 @@ public class TransportIndexDetectorAction
                         detector,
                         listener,
                         this.request.getRefreshPolicy(),
-                        new ArrayList<>(ruleFieldNames));
+                        new ArrayList<>(ruleFieldNames),
+                        TransportIndexDetectorAction.mayStoreWithoutMonitors(
+                                this.request.getMethod(), detector));
             } else if (this.request.getMethod() == Method.PUT) {
                 TransportIndexDetectorAction.this.updateMonitorFromQueries(
                         queries,
@@ -2768,6 +2850,8 @@ public class TransportIndexDetectorAction
                             }
 
                             try {
+                                // Custom rules are referenced by their Content Manager document.id.
+                                Map<String, Rule> customByDocumentId = new HashMap<>();
                                 for (SearchHit hit : hits) {
                                     XContentParser xcp =
                                             XContentType.JSON
@@ -2781,7 +2865,13 @@ public class TransportIndexDetectorAction
                                     String id = hit.getId();
 
                                     queries.add(Pair.of(id, rule));
+                                    if (rule.getDocumentId() != null) {
+                                        customByDocumentId.put(rule.getDocumentId(), rule);
+                                    }
                                 }
+                                detectorInput.setCustomRules(
+                                        TransportIndexDetectorAction.withRuleOrigins(
+                                                detectorInput.getCustomRules(), customByDocumentId, CUSTOM_SPACE));
 
                                 AsyncIndexDetectorsAction.this.resolveRuleFieldNamesAndUpsertMonitorFromQueries(
                                         queries, detector, logIndex, listener);

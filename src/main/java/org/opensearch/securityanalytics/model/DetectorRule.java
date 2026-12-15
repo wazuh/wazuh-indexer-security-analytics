@@ -29,19 +29,53 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
+/**
+ * A rule a detector runs, referenced by its Content Manager id.
+ *
+ * <p>It also records where the rule comes from: the integration it belongs to and its space ({@code
+ * standard} or {@code custom}). A user detector may hold Standard rules in {@code
+ * pre_packaged_rules} and Custom rules in {@code custom_rules}, from different integrations, so the
+ * detector's {@code detector_type} alone does not say where each rule comes from. The origin is
+ * derived by Security Analytics from the stored rule every time the detector is saved; a value sent
+ * by a client is never kept. It is part of the detector document and of the REST responses, but not
+ * of the transport stream: detectors are only built and read on the node that handles the request,
+ * and leaving the stream as it is keeps nodes of different versions readable to each other.
+ *
+ * <p>Two references are equal when their ids are: the origin is derived data, so comparing a stored
+ * detector with an incoming one that carries no origin still finds them equal.
+ */
 public class DetectorRule implements Writeable, ToXContentObject {
 
     private String id;
 
+    private String integration;
+
+    private String space;
+
     private static final List<String> INVALID_CHARACTERS = List.of(" ", "[", "]", "{", "}", "(", ")");
 
     protected static final String RULE_ID_FIELD = "id";
+    protected static final String INTEGRATION_FIELD = "integration";
+    protected static final String SPACE_FIELD = "space";
 
     public DetectorRule(String id) {
+        this(id, null, null);
+    }
+
+    /**
+     * Creates a rule reference with its origin.
+     *
+     * @param id the rule id
+     * @param integration the integration the rule belongs to, or {@code null} if unknown
+     * @param space the space of the rule, or {@code null} if unknown
+     */
+    public DetectorRule(String id, String integration, String space) {
         if (id == null || id.isEmpty()) {
             throw new IllegalArgumentException("Custom Rule id is invalid");
         }
         this.id = id;
+        this.integration = integration;
+        this.space = space;
     }
 
     public DetectorRule(StreamInput sin) throws IOException {
@@ -59,12 +93,20 @@ public class DetectorRule implements Writeable, ToXContentObject {
 
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
-        builder.startObject().field(RULE_ID_FIELD, id).endObject();
-        return builder;
+        builder.startObject().field(RULE_ID_FIELD, id);
+        if (integration != null) {
+            builder.field(INTEGRATION_FIELD, integration);
+        }
+        if (space != null) {
+            builder.field(SPACE_FIELD, space);
+        }
+        return builder.endObject();
     }
 
     public static DetectorRule parse(XContentParser xcp) throws IOException {
         String id = null;
+        String integration = null;
+        String space = null;
 
         XContentParserUtils.ensureExpectedToken(
                 XContentParser.Token.START_OBJECT, xcp.currentToken(), xcp);
@@ -76,9 +118,17 @@ public class DetectorRule implements Writeable, ToXContentObject {
                 case RULE_ID_FIELD:
                     id = xcp.text();
                     break;
+                case INTEGRATION_FIELD:
+                    integration = xcp.textOrNull();
+                    break;
+                case SPACE_FIELD:
+                    space = xcp.textOrNull();
+                    break;
+                default:
+                    xcp.skipChildren();
             }
         }
-        return new DetectorRule(id);
+        return new DetectorRule(id, integration, space);
     }
 
     public static DetectorRule readFrom(StreamInput sin) throws IOException {
@@ -87,6 +137,16 @@ public class DetectorRule implements Writeable, ToXContentObject {
 
     public String getId() {
         return id;
+    }
+
+    /** Returns the integration the rule belongs to, or {@code null} when it was not recorded. */
+    public String getIntegration() {
+        return integration;
+    }
+
+    /** Returns the space of the rule, or {@code null} when it was not recorded. */
+    public String getSpace() {
+        return space;
     }
 
     @Override
