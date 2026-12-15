@@ -12,10 +12,10 @@ LPAREN     : '(' ;
 RPAREN     : ')' ;
 
 SELECTOR: ('1'|'any'|'all')( ' of ' )[A-Za-z_0-9*]+ ;
-IDENTIFIER: [a-zA-Z_] [a-zA-Z_0-9]* ;
+IDENTIFIER: [a-zA-Z_] [a-zA-Z_0-9-]* ;
 WHITESPACE: [ \r\n\t]+ -> skip;
 
-start : expression;
+start : expression EOF;
 
 expression
    : (SELECTOR|IDENTIFIER)                              # identOrSelectExpression

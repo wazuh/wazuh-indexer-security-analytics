@@ -12,6 +12,7 @@
 |-------|---------|
 | [#351](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/351) | Count the Custom and Standard rules of a user detector together against `plugins.security_analytics.max_rules_per_detector` |
 | [#351](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/351) | Let a detector whose rules are all disabled be stopped. Starting it still needs an enabled rule |
+| [#1861](https://github.com/wazuh/wazuh-indexer-plugins/issues/1861) | Retry each case update of `PUT /_plugins/_security_analytics/findings/_update` on a version conflict, so a case saved on a state document is not lost to a concurrent manager write |
 
 ### Removed
 

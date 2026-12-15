@@ -17,6 +17,7 @@
 package org.opensearch.securityanalytics.rules.objects;
 
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -94,8 +95,8 @@ public class SigmaMetadata {
         return new SigmaMetadata(
                 map.get("title") != null ? map.get("title").toString() : null,
                 map.get("author") != null ? map.get("author").toString() : null,
-                map.get("date") != null ? map.get("date").toString() : null,
-                map.get("modified") != null ? map.get("modified").toString() : null,
+                asString(map.get("date")),
+                asString(map.get("modified")),
                 map.get("description") != null ? map.get("description").toString() : null,
                 map.get("references") instanceof List ? (List<String>) map.get("references") : null,
                 map.get("documentation") != null ? map.get("documentation").toString() : null,
@@ -161,6 +162,21 @@ public class SigmaMetadata {
      */
     public String getAuthor() {
         return this.author;
+    }
+
+    /**
+     * Renders a metadata value as a string. A date the YAML loader already resolved to a {@link Date}
+     * (an unquoted {@code 2026-01-02}) is rendered as an ISO 8601 instant so that it stays parseable,
+     * instead of the {@code Thu Jan 01 ...} form of {@link Date#toString()}.
+     */
+    private static String asString(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Date) {
+            return ((Date) value).toInstant().toString();
+        }
+        return value.toString();
     }
 
     /**
