@@ -66,6 +66,7 @@ import org.opensearch.securityanalytics.action.DeleteCorrelationRuleAction;
 import org.opensearch.securityanalytics.action.DeleteCustomLogTypeAction;
 import org.opensearch.securityanalytics.action.DeleteDetectorAction;
 import org.opensearch.securityanalytics.action.DeleteRuleAction;
+import org.opensearch.securityanalytics.action.EventsBackpressureStatusAction;
 import org.opensearch.securityanalytics.action.GetAlertsAction;
 import org.opensearch.securityanalytics.action.GetAllRuleCategoriesAction;
 import org.opensearch.securityanalytics.action.GetCorrelationAlertsAction;
@@ -86,6 +87,7 @@ import org.opensearch.securityanalytics.action.UpdateIndexMappingsAction;
 import org.opensearch.securityanalytics.action.ValidateRulesAction;
 import org.opensearch.securityanalytics.correlation.CorrelationRulesCache;
 import org.opensearch.securityanalytics.correlation.DetectorLookupCache;
+import org.opensearch.securityanalytics.correlation.EventsWriteBlock;
 import org.opensearch.securityanalytics.correlation.LogTypeListCache;
 import org.opensearch.securityanalytics.correlation.alert.CorrelationAlertService;
 import org.opensearch.securityanalytics.correlation.alert.notifications.NotificationService;
@@ -114,6 +116,7 @@ import org.opensearch.securityanalytics.transport.TransportDeleteCorrelationRule
 import org.opensearch.securityanalytics.transport.TransportDeleteCustomLogTypeAction;
 import org.opensearch.securityanalytics.transport.TransportDeleteDetectorAction;
 import org.opensearch.securityanalytics.transport.TransportDeleteRuleAction;
+import org.opensearch.securityanalytics.transport.TransportEventsBackpressureStatusAction;
 import org.opensearch.securityanalytics.transport.TransportGetAlertsAction;
 import org.opensearch.securityanalytics.transport.TransportGetAllRuleCategoriesAction;
 import org.opensearch.securityanalytics.transport.TransportGetCorrelationAlertsAction;
@@ -311,6 +314,13 @@ public class SecurityAnalyticsPlugin extends Plugin
         CorrelationRulesCache correlationRulesCache =
                 new CorrelationRulesCache(
                         SecurityAnalyticsSettings.CORRELATION_METADATA_CACHE_TTL.get(environment.settings()));
+        EventsWriteBlock eventsWriteBlock =
+                new EventsWriteBlock(
+                        environment.settings(),
+                        client,
+                        clusterService,
+                        threadPool,
+                        indexNameExpressionResolver);
 
         // Keep the WCS field validator in line with the events index template
         clusterService.addListener(
@@ -335,7 +345,8 @@ public class SecurityAnalyticsPlugin extends Plugin
                 enrichedFindingService,
                 detectorLookupCache,
                 logTypeListCache,
-                correlationRulesCache);
+                correlationRulesCache,
+                eventsWriteBlock);
     }
 
     /**
@@ -475,6 +486,7 @@ public class SecurityAnalyticsPlugin extends Plugin
                 SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_ENABLED,
                 SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_HIGH_WATERMARK_PERCENT,
                 SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_LOW_WATERMARK_PERCENT,
+                SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_BLOCK,
                 SecurityAnalyticsSettings.MAX_DETECTORS,
                 SecurityAnalyticsSettings.MAX_CASE_MANAGEMENT_BULK_SIZE);
     }
@@ -534,6 +546,8 @@ public class SecurityAnalyticsPlugin extends Plugin
                         DeleteCorrelationRuleAction.INSTANCE, TransportDeleteCorrelationRuleAction.class),
                 new ActionPlugin.ActionHandler<>(
                         AlertingActions.SUBSCRIBE_FINDINGS_ACTION_TYPE, TransportCorrelateFindingAction.class),
+                new ActionHandler<>(
+                        EventsBackpressureStatusAction.INSTANCE, TransportEventsBackpressureStatusAction.class),
                 new ActionPlugin.ActionHandler<>(
                         ListCorrelationsAction.INSTANCE, TransportListCorrelationAction.class),
                 new ActionPlugin.ActionHandler<>(
