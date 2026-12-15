@@ -124,6 +124,10 @@ public class ConditionParser extends Parser {
             return getRuleContext(ExpressionContext.class, 0);
         }
 
+        public TerminalNode EOF() {
+            return getToken(ConditionParser.EOF, 0);
+        }
+
         public StartContext(ParserRuleContext parent, int invokingState) {
             super(parent, invokingState);
         }
@@ -159,6 +163,8 @@ public class ConditionParser extends Parser {
             {
                 setState(4);
                 expression(0);
+                setState(5);
+                match(EOF);
             }
         } catch (RecognitionException re) {
             _localctx.exception = re;
@@ -396,7 +402,7 @@ public class ConditionParser extends Parser {
             int _alt;
             enterOuterAlt(_localctx, 1);
             {
-                setState(14);
+                setState(15);
                 _errHandler.sync(this);
                 switch (_input.LA(1)) {
                     case SELECTOR:
@@ -406,7 +412,7 @@ public class ConditionParser extends Parser {
                             _ctx = _localctx;
                             _prevctx = _localctx;
 
-                            setState(7);
+                            setState(8);
                             _la = _input.LA(1);
                             if (!(_la == SELECTOR || _la == IDENTIFIER)) {
                                 _errHandler.recoverInline(this);
@@ -422,11 +428,11 @@ public class ConditionParser extends Parser {
                             _localctx = new ParenExpressionContext(_localctx);
                             _ctx = _localctx;
                             _prevctx = _localctx;
-                            setState(8);
-                            match(LPAREN);
                             setState(9);
-                            ((ParenExpressionContext) _localctx).inner = expression(0);
+                            match(LPAREN);
                             setState(10);
+                            ((ParenExpressionContext) _localctx).inner = expression(0);
+                            setState(11);
                             match(RPAREN);
                         }
                         break;
@@ -435,9 +441,9 @@ public class ConditionParser extends Parser {
                             _localctx = new NotExpressionContext(_localctx);
                             _ctx = _localctx;
                             _prevctx = _localctx;
-                            setState(12);
-                            match(NOT);
                             setState(13);
+                            match(NOT);
+                            setState(14);
                             expression(3);
                         }
                         break;
@@ -445,7 +451,7 @@ public class ConditionParser extends Parser {
                         throw new NoViableAltException(this);
                 }
                 _ctx.stop = _input.LT(-1);
-                setState(24);
+                setState(25);
                 _errHandler.sync(this);
                 _alt = getInterpreter().adaptivePredict(_input, 2, _ctx);
                 while (_alt != 2 && _alt != org.antlr.v4.runtime.atn.ATN.INVALID_ALT_NUMBER) {
@@ -453,7 +459,7 @@ public class ConditionParser extends Parser {
                         if (_parseListeners != null) triggerExitRuleEvent();
                         _prevctx = _localctx;
                         {
-                            setState(22);
+                            setState(23);
                             _errHandler.sync(this);
                             switch (getInterpreter().adaptivePredict(_input, 1, _ctx)) {
                                 case 1:
@@ -462,12 +468,12 @@ public class ConditionParser extends Parser {
                                                 new AndExpressionContext(new ExpressionContext(_parentctx, _parentState));
                                         ((AndExpressionContext) _localctx).left = _prevctx;
                                         pushNewRecursionContext(_localctx, _startState, RULE_expression);
-                                        setState(16);
+                                        setState(17);
                                         if (!(precpred(_ctx, 2)))
                                             throw new FailedPredicateException(this, "precpred(_ctx, 2)");
-                                        setState(17);
-                                        ((AndExpressionContext) _localctx).operator = match(AND);
                                         setState(18);
+                                        ((AndExpressionContext) _localctx).operator = match(AND);
+                                        setState(19);
                                         ((AndExpressionContext) _localctx).right = expression(3);
                                     }
                                     break;
@@ -477,19 +483,19 @@ public class ConditionParser extends Parser {
                                                 new OrExpressionContext(new ExpressionContext(_parentctx, _parentState));
                                         ((OrExpressionContext) _localctx).left = _prevctx;
                                         pushNewRecursionContext(_localctx, _startState, RULE_expression);
-                                        setState(19);
+                                        setState(20);
                                         if (!(precpred(_ctx, 1)))
                                             throw new FailedPredicateException(this, "precpred(_ctx, 1)");
-                                        setState(20);
-                                        ((OrExpressionContext) _localctx).operator = match(OR);
                                         setState(21);
+                                        ((OrExpressionContext) _localctx).operator = match(OR);
+                                        setState(22);
                                         ((OrExpressionContext) _localctx).right = expression(2);
                                     }
                                     break;
                             }
                         }
                     }
-                    setState(26);
+                    setState(27);
                     _errHandler.sync(this);
                     _alt = getInterpreter().adaptivePredict(_input, 2, _ctx);
                 }
@@ -523,27 +529,27 @@ public class ConditionParser extends Parser {
     }
 
     public static final String _serializedATN =
-            "\u0004\u0001\b\u001c\u0002\u0000\u0007\u0000\u0002\u0001\u0007\u0001\u0001"
-                    + "\u0000\u0001\u0000\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001"
-                    + "\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0003\u0001\u000f\b\u0001\u0001"
-                    + "\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0005"
-                    + "\u0001\u0017\b\u0001\n\u0001\f\u0001\u001a\t\u0001\u0001\u0001\u0000\u0001"
-                    + "\u0002\u0002\u0000\u0002\u0000\u0001\u0001\u0000\u0006\u0007\u001d\u0000"
-                    + "\u0004\u0001\u0000\u0000\u0000\u0002\u000e\u0001\u0000\u0000\u0000\u0004"
-                    + "\u0005\u0003\u0002\u0001\u0000\u0005\u0001\u0001\u0000\u0000\u0000\u0006"
-                    + "\u0007\u0006\u0001\uffff\uffff\u0000\u0007\u000f\u0007\u0000\u0000\u0000"
-                    + "\b\t\u0005\u0004\u0000\u0000\t\n\u0003\u0002\u0001\u0000\n\u000b\u0005"
-                    + "\u0005\u0000\u0000\u000b\u000f\u0001\u0000\u0000\u0000\f\r\u0005\u0003"
-                    + "\u0000\u0000\r\u000f\u0003\u0002\u0001\u0003\u000e\u0006\u0001\u0000\u0000"
-                    + "\u0000\u000e\b\u0001\u0000\u0000\u0000\u000e\f\u0001\u0000\u0000\u0000"
-                    + "\u000f\u0018\u0001\u0000\u0000\u0000\u0010\u0011\n\u0002\u0000\u0000\u0011"
-                    + "\u0012\u0005\u0001\u0000\u0000\u0012\u0017\u0003\u0002\u0001\u0003\u0013"
-                    + "\u0014\n\u0001\u0000\u0000\u0014\u0015\u0005\u0002\u0000\u0000\u0015\u0017"
-                    + "\u0003\u0002\u0001\u0002\u0016\u0010\u0001\u0000\u0000\u0000\u0016\u0013"
-                    + "\u0001\u0000\u0000\u0000\u0017\u001a\u0001\u0000\u0000\u0000\u0018\u0016"
-                    + "\u0001\u0000\u0000\u0000\u0018\u0019\u0001\u0000\u0000\u0000\u0019\u0003"
-                    + "\u0001\u0000\u0000\u0000\u001a\u0018\u0001\u0000\u0000\u0000\u0003\u000e"
-                    + "\u0016\u0018";
+            "\u0004\u0001\b\u001d\u0002\u0000\u0007\u0000\u0002\u0001\u0007\u0001\u0001"
+                    + "\u0000\u0001\u0000\u0001\u0000\u0001\u0001\u0001\u0001\u0001\u0001\u0001"
+                    + "\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0003\u0001\u0010"
+                    + "\b\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001\u0001"
+                    + "\u0001\u0005\u0001\u0018\b\u0001\n\u0001\f\u0001\u001b\t\u0001\u0001\u0001"
+                    + "\u0000\u0001\u0002\u0002\u0000\u0002\u0000\u0001\u0001\u0000\u0006\u0007"
+                    + "\u001e\u0000\u0004\u0001\u0000\u0000\u0000\u0002\u000f\u0001\u0000\u0000"
+                    + "\u0000\u0004\u0005\u0003\u0002\u0001\u0000\u0005\u0006\u0005\u0000\u0000"
+                    + "\u0001\u0006\u0001\u0001\u0000\u0000\u0000\u0007\b\u0006\u0001\uffff\uffff"
+                    + "\u0000\b\u0010\u0007\u0000\u0000\u0000\t\n\u0005\u0004\u0000\u0000\n\u000b"
+                    + "\u0003\u0002\u0001\u0000\u000b\f\u0005\u0005\u0000\u0000\f\u0010\u0001"
+                    + "\u0000\u0000\u0000\r\u000e\u0005\u0003\u0000\u0000\u000e\u0010\u0003\u0002"
+                    + "\u0001\u0003\u000f\u0007\u0001\u0000\u0000\u0000\u000f\t\u0001\u0000\u0000"
+                    + "\u0000\u000f\r\u0001\u0000\u0000\u0000\u0010\u0019\u0001\u0000\u0000\u0000"
+                    + "\u0011\u0012\n\u0002\u0000\u0000\u0012\u0013\u0005\u0001\u0000\u0000\u0013"
+                    + "\u0018\u0003\u0002\u0001\u0003\u0014\u0015\n\u0001\u0000\u0000\u0015\u0016"
+                    + "\u0005\u0002\u0000\u0000\u0016\u0018\u0003\u0002\u0001\u0002\u0017\u0011"
+                    + "\u0001\u0000\u0000\u0000\u0017\u0014\u0001\u0000\u0000\u0000\u0018\u001b"
+                    + "\u0001\u0000\u0000\u0000\u0019\u0017\u0001\u0000\u0000\u0000\u0019\u001a"
+                    + "\u0001\u0000\u0000\u0000\u001a\u0003\u0001\u0000\u0000\u0000\u001b\u0019"
+                    + "\u0001\u0000\u0000\u0000\u0003\u000f\u0017\u0019";
     public static final ATN _ATN = new ATNDeserializer().deserialize(_serializedATN.toCharArray());
 
     static {
