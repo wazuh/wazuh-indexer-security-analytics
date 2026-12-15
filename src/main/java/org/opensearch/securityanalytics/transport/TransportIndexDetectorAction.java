@@ -172,12 +172,32 @@ public class TransportIndexDetectorAction
 
     /**
      * Error raised when a detector resolves to zero monitors because it has no compatible rules.
-     * Raised on create and on update alike, so the wording states the requirement rather than the
-     * operation, and points at the most frequent cause, every rule of the detector being disabled.
+     * Raised on create and on an update that leaves the detector running, so the wording states the
+     * requirement rather than the operation, and points at the most frequent cause, every rule of the
+     * detector being disabled. An update that stops the detector is not refused, see {@link
+     * #mayStoreWithoutMonitors}.
      */
     static final String NO_COMPATIBLE_RULES_ERROR =
             "Detector must have at least one enabled rule matching its type. "
                     + "If all of its rules are disabled, enable one before saving.";
+
+    /**
+     * Whether a detector that resolves to zero monitors may still be stored, instead of being refused
+     * with {@link #NO_COMPATIBLE_RULES_ERROR}.
+     *
+     * <p>Only an update that stops the detector qualifies. A detector whose rules are all disabled
+     * loses its monitors but keeps running, and every later update builds its monitors from scratch:
+     * refusing an update that stops it would leave the user no way to stop it but deleting it. A
+     * stopped detector without monitors runs nothing, and gets its monitors back once one of its rules
+     * is enabled again. Creating a detector, or keeping one running, still needs an enabled rule.
+     *
+     * @param method the method of the request storing the detector.
+     * @param detector the detector being stored.
+     * @return true if the detector may be stored without monitors.
+     */
+    static boolean mayStoreWithoutMonitors(Method method, Detector detector) {
+        return method == Method.PUT && !detector.getEnabled();
+    }
 
     /**
      * Returns the error of a standard detector that holds both pre-packaged and custom rules, or
@@ -784,7 +804,8 @@ public class TransportIndexDetectorAction
             Detector detector,
             ActionListener<List<IndexMonitorResponse>> listener,
             WriteRequest.RefreshPolicy refreshPolicy,
-            List<String> queryFieldNames) {
+            List<String> queryFieldNames,
+            boolean allowNoMonitors) {
         List<Pair<String, Rule>> docLevelRules =
                 rulesById.stream()
                         .filter(it -> !it.getRight().isAggregationRule())
@@ -886,8 +907,12 @@ public class TransportIndexDetectorAction
                                         },
                                         listener::onFailure);
                             } else {
-                                // Failure if detector doesn't have any monitor
+                                // Failure if detector doesn't have any monitor, unless it is being stopped
                                 if (monitorRequests.isEmpty()) {
+                                    if (allowNoMonitors) {
+                                        listener.onResponse(Collections.emptyList());
+                                        return;
+                                    }
                                     listener.onFailure(
                                             new OpenSearchStatusException(
                                                     NO_COMPATIBLE_RULES_ERROR, RestStatus.BAD_REQUEST));
@@ -2697,7 +2722,9 @@ public class TransportIndexDetectorAction
                         detector,
                         listener,
                         this.request.getRefreshPolicy(),
-                        new ArrayList<>(ruleFieldNames));
+                        new ArrayList<>(ruleFieldNames),
+                        TransportIndexDetectorAction.mayStoreWithoutMonitors(
+                                this.request.getMethod(), detector));
             } else if (this.request.getMethod() == Method.PUT) {
                 TransportIndexDetectorAction.this.updateMonitorFromQueries(
                         queries,

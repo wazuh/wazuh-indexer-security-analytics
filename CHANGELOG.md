@@ -11,6 +11,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#351](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/351) | Count the Custom and Standard rules of a user detector together against `plugins.security_analytics.max_rules_per_detector` |
+| [#351](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/351) | Let a detector whose rules are all disabled be stopped. Starting it still needs an enabled rule |
 
 ### Removed
 

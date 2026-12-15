@@ -445,6 +445,40 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
         verify(client).search(any(SearchRequest.class), any(ActionListener.class));
     }
 
+    /** A detector with no rules, running or stopped. */
+    private static Detector detectorWithoutRules(boolean enabled) {
+        DetectorInput input =
+                new DetectorInput(
+                        "test",
+                        List.of("wazuh-events-v5-applications"),
+                        Collections.emptyList(),
+                        Collections.emptyList());
+        Detector detector = randomDetectorWithInputs(List.of(input));
+        detector.setEnabled(enabled);
+        return detector;
+    }
+
+    public void testMayStoreWithoutMonitors_updateThatStopsTheDetector_isAllowed() {
+        assertTrue(
+                TransportIndexDetectorAction.mayStoreWithoutMonitors(
+                        RestRequest.Method.PUT, detectorWithoutRules(false)));
+    }
+
+    public void testMayStoreWithoutMonitors_updateThatKeepsItRunning_isRefused() {
+        assertFalse(
+                TransportIndexDetectorAction.mayStoreWithoutMonitors(
+                        RestRequest.Method.PUT, detectorWithoutRules(true)));
+    }
+
+    public void testMayStoreWithoutMonitors_create_isRefusedEvenStopped() {
+        assertFalse(
+                TransportIndexDetectorAction.mayStoreWithoutMonitors(
+                        RestRequest.Method.POST, detectorWithoutRules(false)));
+        assertFalse(
+                TransportIndexDetectorAction.mayStoreWithoutMonitors(
+                        RestRequest.Method.POST, detectorWithoutRules(true)));
+    }
+
     public void testValidateRuleCount_emptyRules_returnsNull() {
         DetectorInput input =
                 new DetectorInput(
