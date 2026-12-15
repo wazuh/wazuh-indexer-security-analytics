@@ -47,6 +47,10 @@ import java.util.Map;
  * {@code _index}, and a {@code case} object with the case-management fields to set. The {@code
  * case} object is validated against the Wazuh Common Schema (WCS) and its enum values are
  * normalized before the update is applied (see {@link CaseValidator}).
+ *
+ * <p>The documents can be findings or state documents ({@code wazuh-states-*}). Each update merges
+ * only {@code wazuh.case}, and is retried when the document changes between its read and its write
+ * (see {@link #RETRY_ON_CONFLICT}).
  */
 public class RestUpdateFindingsAction extends BaseRestHandler {
     private static final Logger log = LogManager.getLogger(RestUpdateFindingsAction.class);
@@ -58,6 +62,13 @@ public class RestUpdateFindingsAction extends BaseRestHandler {
     private static final String FIELD_WAZUH = "wazuh";
     private static final String FIELD_MESSAGE = "message";
     private static final String FIELD_STATUS = "status";
+
+    /**
+     * Times each update is retried when the document changes between its read and its write. The
+     * manager rewrites state documents at any time, keeping their {@code wazuh.case}, and the update
+     * merges only {@code wazuh.case}, so applying it again over the newer version loses nothing.
+     */
+    static final int RETRY_ON_CONFLICT = 3;
 
     private final ClusterSettings clusterSettings;
 
@@ -165,7 +176,9 @@ public class RestUpdateFindingsAction extends BaseRestHandler {
 
                 Map<String, Object> updateDoc = Map.of(FIELD_WAZUH, Map.of(FIELD_CASE, caseMap));
                 UpdateRequest updateRequest =
-                        new UpdateRequest(index, id).doc(updateDoc, MediaTypeRegistry.JSON);
+                        new UpdateRequest(index, id)
+                                .doc(updateDoc, MediaTypeRegistry.JSON)
+                                .retryOnConflict(RETRY_ON_CONFLICT);
                 bulkRequest.add(updateRequest);
             }
 
