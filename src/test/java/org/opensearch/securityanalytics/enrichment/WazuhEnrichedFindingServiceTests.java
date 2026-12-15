@@ -905,6 +905,36 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         Assert.assertEquals(findings, written.size());
     }
 
+    /**
+     * A flush stops resending the backlog once a resend is rejected with the retry queue half full:
+     * the writes it did not send stay queued and go out on the next flush.
+     */
+    public void testRejectedResend_leavesTheRestOfTheBacklogForTheNextFlush() throws Exception {
+        this.service.setBulkBatchSize(10);
+        this.service.setMaxPendingRetries(50);
+        String[] backlog = new String[25];
+        for (int i = 0; i < backlog.length; i++) {
+            backlog[i] = "a-" + i;
+        }
+        this.sendQueued(backlog);
+        this.sentBulks.get(0).listener().onFailure(WazuhEnrichedFindingServiceTests.rejectedBulk());
+
+        this.inlineFailure = WazuhEnrichedFindingServiceTests.rejectedBulk();
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals("One resend is rejected, the other two wait", 2, this.sentBulks.size());
+        Assert.assertEquals(35L, this.service.getRetriedCount());
+
+        this.inlineFailure = null;
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals(5, this.sentBulks.size());
+        Set<String> resent = new HashSet<>();
+        for (SentBulk bulk : this.sentBulks.subList(2, 5)) {
+            resent.addAll(WazuhEnrichedFindingServiceTests.ids(bulk));
+        }
+        Assert.assertEquals(Set.of(backlog), resent);
+        Assert.assertEquals(0L, this.service.getDroppedCount());
+    }
+
     /** Statuses and causes that clear up on their own are retried; the rest are not. */
     public void testIsRetryable() {
         assertTrue(WazuhEnrichedFindingService.isRetryable(RestStatus.TOO_MANY_REQUESTS, null));

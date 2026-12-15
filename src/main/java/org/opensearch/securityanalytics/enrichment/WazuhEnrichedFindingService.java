@@ -1226,11 +1226,13 @@ public class WazuhEnrichedFindingService implements Closeable {
     /**
      * Resends the writes waiting on {@link #retryQueue}, in bulks of at most {@link #bulkBatchSize}
      * items so a large backlog does not turn into one oversized request. Only writes queued before
-     * this call are sent: a write that fails again lands back on the queue for the next flush.
+     * this call are sent: a write that fails again lands back on the queue for the next flush. Stops
+     * once a resend sets {@link #writesPaused}: the writes not sent yet stay on the queue, in order
+     * and without spending an attempt.
      */
     private void flushRetries() {
         int remaining = this.retryQueueSize.get();
-        while (remaining > 0) {
+        while (remaining > 0 && !this.writesPaused) {
             List<PendingWrite> batch = new ArrayList<>();
             PendingWrite write;
             while (batch.size() < this.bulkBatchSize
