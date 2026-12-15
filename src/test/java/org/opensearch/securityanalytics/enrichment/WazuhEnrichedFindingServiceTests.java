@@ -801,6 +801,110 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         assertEquals(List.of("busy-1"), ids(sentBulks.get(1)));
     }
 
+    /**
+     * A bulk the node rejects as a whole, as the coordinating indexing-pressure limit does, is
+     * absorbed by the retry queue while it is under half full: the next bulk goes out. Once it is
+     * half full, new writes and new reads wait for the next flush, which resends first.
+     */
+    public void testRejectedBulk_holdsNewWritesAndReadsOnceTheRetryQueueIsHalfFull()
+            throws Exception {
+        this.service.setMaxPendingRetries(4);
+        this.sendQueued("busy-1");
+        this.sentBulks.get(0).listener().onFailure(WazuhEnrichedFindingServiceTests.rejectedBulk());
+
+        this.sendQueued("busy-2");
+        Assert.assertEquals(
+                "Under half the retry queue, the next bulk goes out", 2, this.sentBulks.size());
+        this.sentBulks.get(1).listener().onFailure(WazuhEnrichedFindingServiceTests.rejectedBulk());
+
+        this.sendQueued("new-1");
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+        Assert.assertEquals("No bulk is sent before the next flush", 2, this.sentBulks.size());
+        Assert.assertTrue("No read starts before the next flush", this.sentMultiGets.isEmpty());
+
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals(4, this.sentBulks.size());
+        Assert.assertEquals(
+                List.of("busy-1", "busy-2"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(2)));
+        Assert.assertEquals(
+                List.of("new-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(3)));
+        Assert.assertEquals(1, this.sentMultiGets.size());
+    }
+
+    /** An item rejected on the node that holds the shard holds new writes the same way. */
+    public void testRejectedItem_holdsNewWritesUntilNextFlush() throws Exception {
+        this.service.setMaxPendingRetries(2);
+        this.sendQueued("busy-1");
+        this.respond(0, WazuhEnrichedFindingServiceTests.rejectedItem(0, "busy-1"));
+
+        this.sendQueued("new-1");
+        Assert.assertEquals("No bulk is sent before the next flush", 1, this.sentBulks.size());
+
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals(3, this.sentBulks.size());
+        Assert.assertEquals(
+                List.of("busy-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(1)));
+        Assert.assertEquals(
+                List.of("new-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(2)));
+    }
+
+    /**
+     * Only a rejection holds the writes. A block, an unavailable shard, a permanent failure and a
+     * replay do not, even with the retry queue half full.
+     */
+    public void testFailureOtherThanARejection_doesNotHoldNewWrites() throws Exception {
+        this.service.setMaxPendingRetries(4);
+        this.sendQueued("blocked-1", "busy-1", "bad-1", "dup-1");
+        this.respond(
+                0,
+                new BulkItemResponse(
+                        0,
+                        DocWriteRequest.OpType.CREATE,
+                        new BulkItemResponse.Failure(
+                                "wazuh-findings-v5-detection",
+                                "blocked-1",
+                                new ClusterBlockException(
+                                        Set.of(IndexMetadata.INDEX_READ_ONLY_ALLOW_DELETE_BLOCK)))),
+                WazuhEnrichedFindingServiceTests.failedItem(1, "busy-1", RestStatus.SERVICE_UNAVAILABLE),
+                WazuhEnrichedFindingServiceTests.failedItem(2, "bad-1", RestStatus.BAD_REQUEST),
+                WazuhEnrichedFindingServiceTests.failedItem(3, "dup-1", RestStatus.CONFLICT));
+        Assert.assertEquals("Half of the retry queue", 2L, this.service.getRetriedCount());
+
+        this.sendQueued("new-1");
+        Assert.assertEquals(2, this.sentBulks.size());
+        Assert.assertEquals(
+                List.of("new-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(1)));
+    }
+
+    /**
+     * With the default settings, a node that rejects every bulk while enough findings arrive to fill
+     * 150 bulks, through one flush, loses none of them: they are all written once it accepts writes.
+     */
+    public void testRejectionBurst_dropsNothingWithTheDefaults() throws Exception {
+        int findings = 15000;
+        this.inlineFailure = WazuhEnrichedFindingServiceTests.rejectedBulk();
+        for (int i = 0; i < findings; i++) {
+            this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-" + i, "doc-" + i, EVENTS));
+            this.answerReads();
+        }
+        this.invokePrivate("periodicFlush");
+        this.answerReads();
+        int sentWhileRejecting = this.sentBulks.size();
+
+        this.inlineFailure = null;
+        this.invokePrivate("periodicFlush");
+        this.answerReads();
+        this.invokePrivate("periodicFlush");
+
+        Assert.assertEquals(0L, this.service.getDroppedCount());
+        Assert.assertEquals(0L, this.service.getRejectedCount());
+        Set<String> written = new HashSet<>();
+        for (SentBulk bulk : this.sentBulks.subList(sentWhileRejecting, this.sentBulks.size())) {
+            written.addAll(WazuhEnrichedFindingServiceTests.ids(bulk));
+        }
+        Assert.assertEquals(findings, written.size());
+    }
+
     /** Statuses and causes that clear up on their own are retried; the rest are not. */
     public void testIsRetryable() {
         assertTrue(WazuhEnrichedFindingService.isRetryable(RestStatus.TOO_MANY_REQUESTS, null));
@@ -1259,6 +1363,40 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
     /** Completes the {@code index}-th source MultiGet with the given items, in request order. */
     private void answer(int index, MultiGetItemResponse... items) {
         this.sentMultiGets.get(index).listener().onResponse(new MultiGetResponse(items));
+    }
+
+    /** Number of source MultiGets {@link #answerReads} has answered so far. */
+    private int answeredReads;
+
+    /**
+     * Answers, with every event found, each source MultiGet not answered yet, including the ones
+     * those answers start.
+     */
+    private void answerReads() {
+        while (this.answeredReads < this.sentMultiGets.size()) {
+            SentMultiGet read = this.sentMultiGets.get(this.answeredReads);
+            MultiGetItemResponse[] items =
+                    WazuhEnrichedFindingServiceTests.docIds(read).stream()
+                            .map(WazuhEnrichedFindingServiceTests::found)
+                            .toArray(MultiGetItemResponse[]::new);
+            this.answer(this.answeredReads++, items);
+        }
+    }
+
+    /** A bulk refused by the coordinating indexing-pressure limit of the node that received it. */
+    private static OpenSearchRejectedExecutionException rejectedBulk() {
+        return new OpenSearchRejectedExecutionException("rejected execution of coordinating operation");
+    }
+
+    /**
+     * An item rejected by a full write pool on the node holding the shard, as it reaches this node.
+     */
+    private static BulkItemResponse rejectedItem(int itemId, String id) {
+        return new BulkItemResponse(
+                itemId,
+                DocWriteRequest.OpType.CREATE,
+                new BulkItemResponse.Failure(
+                        "wazuh-findings-v5-detection", id, WazuhEnrichedFindingServiceTests.rejected()));
     }
 
     /**

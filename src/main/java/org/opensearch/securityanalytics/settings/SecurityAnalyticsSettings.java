@@ -416,7 +416,9 @@ public class SecurityAnalyticsSettings {
      * Maximum number of enriched findings allowed to wait for a write retry in {@code
      * WazuhEnrichedFindingService}, and of findings allowed to wait to read their triggering events
      * again. Each bound applies on its own. Bounds heap growth during a long outage: past this size,
-     * failed writes and reads are dropped and counted instead of queued.
+     * failed writes and reads are dropped and counted instead of queued. A write rejected while the
+     * write retry queue is at least half full also pauses the writes and the reads until the next
+     * periodic flush.
      */
     public static final Setting<Integer> ENRICHED_FINDINGS_MAX_PENDING_RETRIES =
             Setting.intSetting(
