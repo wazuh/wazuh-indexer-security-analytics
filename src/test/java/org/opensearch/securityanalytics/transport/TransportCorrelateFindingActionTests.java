@@ -19,6 +19,7 @@ package org.opensearch.securityanalytics.transport;
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.ResourceAlreadyExistsException;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
@@ -52,12 +53,16 @@ import org.opensearch.securityanalytics.model.Detector;
 import org.opensearch.securityanalytics.settings.SecurityAnalyticsSettings;
 import org.opensearch.securityanalytics.util.CorrelationIndices;
 import org.opensearch.securityanalytics.util.DetectorIndices;
+import org.opensearch.securityanalytics.util.IndexUtils;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
+import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.IndicesAdminClient;
+import org.junit.Assert;
 
 import java.lang.reflect.Field;
 import java.time.Instant;
@@ -367,6 +372,71 @@ public class TransportCorrelateFindingActionTests extends OpenSearchTestCase {
             assertEquals(org.opensearch.core.rest.RestStatus.OK, response.getValue().getStatus());
             verify(overflow, never()).onFailure(any());
         }
+    }
+
+    /**
+     * By default a full correlation backlog leaves the events indices writable: the findings that do
+     * not fit are still enriched and only skip correlation, so nothing asks for the write block.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDefaultSettings_fullBacklogLeavesEventsWritable() throws Exception {
+        DetectorLookupCache cache = new DetectorLookupCache(TimeValue.timeValueMinutes(5));
+        cache.put("monitor-1", TestHelpers.randomDetector(List.of()));
+        Settings settings =
+                Settings.builder()
+                        .put(SecurityAnalyticsSettings.CORRELATION_MAX_IN_FLIGHT_FINDINGS.getKey(), 1)
+                        .put(SecurityAnalyticsSettings.CORRELATION_MAX_PENDING_FINDINGS.getKey(), 1)
+                        .build();
+        TestSetup s = this.buildTestSetup(settings, cache);
+        when(s.detectorIndices.detectorIndexExists()).thenReturn(true);
+        AdminClient admin = mock(AdminClient.class);
+        IndicesAdminClient indicesAdmin = mock(IndicesAdminClient.class);
+        when(s.client.admin()).thenReturn(admin);
+        when(admin.indices()).thenReturn(indicesAdmin);
+
+        int burst = 10;
+        for (int i = 0; i < burst; i++) {
+            this.buildAsyncAction(s, "finding-" + i, mock(ActionListener.class)).start();
+        }
+
+        Assert.assertEquals(
+                "every finding of the burst is enriched",
+                burst,
+                TransportCorrelateFindingActionTests.enrichedFindingIds(s).size());
+        verify(indicesAdmin, never()).updateSettings(any(), any());
+    }
+
+    /**
+     * With the events backpressure turned on, a full correlation backlog write-blocks the events
+     * indices.
+     */
+    @SuppressWarnings("unchecked")
+    public void testBackpressureEnabled_fullBacklogWriteBlocksEvents() throws Exception {
+        DetectorLookupCache cache = new DetectorLookupCache(TimeValue.timeValueMinutes(5));
+        cache.put("monitor-1", TestHelpers.randomDetector(List.of()));
+        Settings settings =
+                Settings.builder()
+                        .put(SecurityAnalyticsSettings.CORRELATION_MAX_IN_FLIGHT_FINDINGS.getKey(), 1)
+                        .put(SecurityAnalyticsSettings.CORRELATION_MAX_PENDING_FINDINGS.getKey(), 1)
+                        .put(SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_ENABLED.getKey(), true)
+                        .build();
+        TestSetup s = this.buildTestSetup(settings, cache);
+        when(s.detectorIndices.detectorIndexExists()).thenReturn(true);
+        AdminClient admin = mock(AdminClient.class);
+        IndicesAdminClient indicesAdmin = mock(IndicesAdminClient.class);
+        when(s.client.admin()).thenReturn(admin);
+        when(admin.indices()).thenReturn(indicesAdmin);
+
+        for (int i = 0; i < 10; i++) {
+            this.buildAsyncAction(s, "finding-" + i, mock(ActionListener.class)).start();
+        }
+
+        ArgumentCaptor<UpdateSettingsRequest> request =
+                ArgumentCaptor.forClass(UpdateSettingsRequest.class);
+        verify(indicesAdmin).updateSettings(request.capture(), any());
+        Assert.assertArrayEquals(
+                new String[] {IndexUtils.WCS_EVENTS_INDEX_PATTERN}, request.getValue().indices());
+        Assert.assertEquals("true", request.getValue().settings().get("index.blocks.write"));
     }
 
     /**
