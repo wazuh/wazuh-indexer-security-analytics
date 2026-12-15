@@ -16,7 +16,10 @@
  */
 package org.opensearch.securityanalytics.rules.objects;
 
+import org.opensearch.common.time.DateFormatter;
+import org.opensearch.common.time.DateFormatters;
 import org.opensearch.securityanalytics.rules.exceptions.CompositeSigmaErrors;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaConditionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaDateError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaDetectionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
@@ -26,7 +29,8 @@ import org.opensearch.securityanalytics.rules.exceptions.SigmaLogsourceError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaStatusError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaTitleError;
 
-import java.text.SimpleDateFormat;
+import java.time.DateTimeException;
+import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -41,6 +45,10 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 import org.yaml.snakeyaml.representer.Representer;
 
 public class SigmaRule {
+
+    /** The date formats a rule's {@code date} may use; see {@link #parseDate(Object)}. */
+    private static final DateFormatter DATE_FORMATTER =
+            DateFormatter.forPattern("strict_date_optional_time||epoch_millis||yyyy/MM/dd");
 
     private String title;
 
@@ -246,18 +254,13 @@ public class SigmaRule {
                 (metadata != null && metadata.getDate() != null) ? metadata.getDate() : rule.get("date");
         if (dateObj != null) {
             try {
-                String dateStr = dateObj.toString();
-                if (dateStr.contains("/")) {
-                    SimpleDateFormat formatter = new SimpleDateFormat("yyyy/MM/dd", Locale.getDefault());
-                    ruleDate = formatter.parse(dateStr);
-                } else if (dateStr.contains("-")) {
-                    SimpleDateFormat formatter = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
-                    ruleDate = formatter.parse(dateStr);
-                }
-            } catch (Exception ex) {
+                ruleDate = parseDate(dateObj);
+            } catch (IllegalArgumentException | DateTimeException ex) {
                 errors.addError(
                         new SigmaDateError(
-                                "Rule date " + dateObj + " is invalid, must be yyyy/mm/dd or yyyy-mm-dd"));
+                                "Rule date "
+                                        + dateObj
+                                        + " is invalid, must be an ISO 8601 date or date-time, epoch milliseconds or yyyy/mm/dd"));
             }
         }
 
@@ -276,9 +279,13 @@ public class SigmaRule {
         if (rule.containsKey("detection")) {
             try {
                 detections = SigmaDetections.fromDict((Map<String, Object>) rule.get("detection"));
+            } catch (SigmaConditionError ex) {
+                // Reported as it is: it names what is wrong with the condition, which a "must have
+                // a detection" error would hide.
+                errors.addError(ex);
             } catch (SigmaError ex) {
                 // The reason is kept: on its own the message cannot tell a missing detection from
-                // one that is present but refused, such as a condition over the size limits.
+                // one that is present but refused, such as a regular expression over the size limits.
                 errors.addError(
                         new SigmaDetectionError(
                                 "Sigma rule must have a detection definitions: " + ex.getMessage()));
@@ -376,6 +383,25 @@ public class SigmaRule {
                         compliance);
         parsed.setSigmaId(sigmaId);
         return parsed;
+    }
+
+    /**
+     * Parses the {@code date} of a rule. Accepts what the {@code
+     * strict_date_optional_time||epoch_millis} mapping of the content indices accepts (an ISO 8601
+     * date or date-time, or epoch milliseconds) plus the {@code yyyy/MM/dd} form of the Sigma
+     * specification. A value the YAML loader already resolved to a {@link Date} is used as is.
+     *
+     * @param dateObj the raw value of the {@code date} field, never {@code null}
+     * @return the parsed date
+     * @throws IllegalArgumentException if the value does not match any accepted format
+     * @throws DateTimeException if the parsed value cannot be converted to an instant
+     */
+    static Date parseDate(Object dateObj) {
+        if (dateObj instanceof Date) {
+            return (Date) dateObj;
+        }
+        TemporalAccessor accessor = DATE_FORMATTER.parse(dateObj.toString().trim());
+        return Date.from(DateFormatters.from(accessor).toInstant());
     }
 
     public static SigmaRule fromYaml(String rule, boolean collectErrors) {

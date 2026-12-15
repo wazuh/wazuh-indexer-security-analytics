@@ -16,8 +16,12 @@
  */
 package org.opensearch.securityanalytics.rules.objects;
 
+import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.RecognitionException;
+import org.antlr.v4.runtime.Recognizer;
+import org.antlr.v4.runtime.misc.ParseCancellationException;
 
 import org.apache.commons.lang3.tuple.Pair;
 import org.opensearch.securityanalytics.rules.aggregation.AggregationItem;
@@ -40,7 +44,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -86,13 +90,36 @@ public class SigmaCondition {
 
     private SigmaDetections detections;
 
-    private ConditionParser parser;
+    /** The condition's parse tree, built once by the constructor and visited by every parse. */
+    private final ConditionParser.StartContext conditionTree;
 
-    private AggregationParser aggParser;
+    /** The aggregation's parse tree, or {@code null} when the condition has no aggregation. */
+    private final AggregationParser.Comparison_exprContext aggregationTree;
 
     private ConditionTraverseVisitor conditionVisitor;
 
-    private AggregationTraverseVisitor aggVisitor;
+    /**
+     * Fails a parse at its first syntax error, lexical or grammatical. ANTLR's default strategy
+     * recovers from errors instead: it inserts missing tokens and drops unexpected ones, so a broken
+     * condition yields a tree with empty nodes, or silently loses part of its text. Its default
+     * listener only prints the error to standard error.
+     */
+    private static final class FailFastErrorListener extends BaseErrorListener {
+
+        private static final FailFastErrorListener INSTANCE = new FailFastErrorListener();
+
+        @Override
+        public void syntaxError(
+                Recognizer<?, ?> recognizer,
+                Object offendingSymbol,
+                int line,
+                int charPositionInLine,
+                String msg,
+                RecognitionException e) {
+            throw new ParseCancellationException(
+                    String.format(Locale.ROOT, "line %d:%d %s", line, charPositionInLine, msg));
+        }
+    }
 
     /**
      * Normalize operators in the condition string to lowercase to ensure they are correctly
@@ -159,39 +186,106 @@ public class SigmaCondition {
         }
     }
 
+    /**
+     * Checks the condition's size and syntax, and builds its parse tree.
+     *
+     * <p>A syntax error is reported here, while the rule is read, so it reaches the caller with the
+     * rule's other errors instead of surfacing later, when the rule is converted. Whether the
+     * detections the condition names exist is checked by {@link #parsed()}.
+     *
+     * @param condition the condition as written in the rule, aggregation included.
+     * @param detections the rule's detections.
+     * @throws SigmaConditionError when the condition is too large, or is not valid Sigma syntax.
+     */
     public SigmaCondition(String condition, SigmaDetections detections) throws SigmaConditionError {
         SigmaCondition.validateSize(condition);
-        condition = SigmaCondition.normalizeOperators(condition);
-        if (condition.contains(" | ")) {
-            this.condition = condition.split(" \\| ")[0];
-            this.aggregation = condition.split(" \\| ")[1];
-        } else {
-            this.condition = condition;
-            this.aggregation = "";
-        }
+        // Split before normalizing, so that an error message quotes the text as written. Any text
+        // after a second " | " stays in the aggregation, and so does an empty one: both then fail
+        // to parse instead of being dropped.
+        String[] written = condition.split(" \\| ", 2);
+        this.condition = SigmaCondition.normalizeOperators(written[0]);
+        this.aggregation = written.length > 1 ? SigmaCondition.normalizeOperators(written[1]) : "";
 
         this.detections = detections;
-
-        ConditionLexer lexer = new ConditionLexer(CharStreams.fromString(this.condition));
-        this.parser = new ConditionParser(new CommonTokenStream(lexer));
         this.conditionVisitor = new ConditionTraverseVisitor(this);
 
-        AggregationLexer aggLexer = new AggregationLexer(CharStreams.fromString(this.aggregation));
-        this.aggParser = new AggregationParser(new CommonTokenStream(aggLexer));
-        this.aggVisitor = new AggregationTraverseVisitor();
+        this.conditionTree =
+                SigmaCondition.parseStrictly(
+                        "condition",
+                        written[0],
+                        () -> {
+                            ConditionLexer lexer =
+                                    SigmaCondition.failFast(
+                                            new ConditionLexer(CharStreams.fromString(this.condition)));
+                            return SigmaCondition.failFast(new ConditionParser(new CommonTokenStream(lexer)))
+                                    .start();
+                        });
+        this.aggregationTree =
+                written.length == 1
+                        ? null
+                        : SigmaCondition.parseStrictly(
+                                "aggregation",
+                                written[1],
+                                () -> {
+                                    AggregationLexer lexer =
+                                            SigmaCondition.failFast(
+                                                    new AggregationLexer(CharStreams.fromString(this.aggregation)));
+                                    return SigmaCondition.failFast(
+                                                    new AggregationParser(new CommonTokenStream(lexer)))
+                                            .comparison_expr();
+                                });
     }
 
     /**
-     * Parses the condition and its aggregation.
+     * Makes a lexer or parser stop at its first syntax error.
+     *
+     * @param recognizer the lexer or parser.
+     * @return the same recognizer.
+     */
+    private static <R extends Recognizer<?, ?>> R failFast(R recognizer) {
+        recognizer.removeErrorListeners();
+        recognizer.addErrorListener(FailFastErrorListener.INSTANCE);
+        return recognizer;
+    }
+
+    /**
+     * Runs a fail-fast parse and reports its syntax error as a condition error.
      *
      * <p>{@link #validateSize} keeps conditions shallow enough to parse, so a {@link
-     * StackOverflowError} here is not expected. Should one happen anyway, it is reported as a
-     * condition error: the parse works only on this object's own state, so nothing is left
-     * half-updated, and letting the error escape would reach OpenSearch's uncaught-error handler,
-     * which halts the node.
+     * StackOverflowError} is not expected. Should one happen anyway, it is reported as a condition
+     * error too: letting it escape would reach OpenSearch's uncaught-error handler, which halts the
+     * node.
+     *
+     * @param part which part of the condition is parsed, for the error message.
+     * @param written that part as written in the rule.
+     * @param parse the parse.
+     * @return the parse tree.
+     * @throws SigmaConditionError when the text is not valid syntax.
+     */
+    private static <T> T parseStrictly(String part, String written, Supplier<T> parse)
+            throws SigmaConditionError {
+        try {
+            return parse.get();
+        } catch (ParseCancellationException e) {
+            throw new SigmaConditionError(
+                    String.format(
+                            Locale.ROOT, "Sigma %s '%s' is not valid: %s", part, written, e.getMessage()));
+        } catch (StackOverflowError e) {
+            throw new SigmaConditionError("Sigma condition is too deeply nested to parse");
+        }
+    }
+
+    /**
+     * Builds the condition items and the aggregation from the trees the constructor parsed. Each call
+     * builds new items, so it can be called any number of times.
+     *
+     * <p>A {@link StackOverflowError} is reported as a condition error too, because letting it escape
+     * would halt the node. Building the items works only on new objects, so nothing is left
+     * half-updated.
      *
      * @return the parsed condition and, when the condition has one, its aggregation.
-     * @throws SigmaConditionError when the condition cannot be parsed.
+     * @throws SigmaConditionError when the condition names a detection the rule does not define, or a
+     *     detection cannot be used where it appears.
      */
     public Pair<ConditionItem, AggregationItem> parsed() throws SigmaConditionError {
         try {
@@ -202,22 +296,27 @@ public class SigmaCondition {
     }
 
     private Pair<ConditionItem, AggregationItem> parse() throws SigmaConditionError {
+        Either<ConditionItem, String> itemOrCondition;
+        try {
+            itemOrCondition = this.conditionVisitor.visit(this.conditionTree);
+        } catch (ConditionTraverseVisitor.UncheckedConditionError e) {
+            throw e.getCause();
+        }
         ConditionItem parsedConditionItem;
-        Either<ConditionItem, String> itemOrCondition = conditionVisitor.visit(parser.start());
         if (itemOrCondition.isLeft()) {
             parsedConditionItem = itemOrCondition.getLeft();
         } else {
+            // A lone identifier or selector, possibly in parentheses: resolve the token itself.
+            AnyOneOf<ConditionItem, ConditionFieldEqualsValueExpression, ConditionValueExpression> item =
+                    this.parsed(itemOrCondition.get());
             parsedConditionItem =
-                    Objects.requireNonNull(parsed(condition)).isLeft()
-                            ? Objects.requireNonNull(parsed(condition)).getLeft()
-                            : ((Objects.requireNonNull(parsed(condition))).isMiddle()
-                                    ? Objects.requireNonNull(parsed(condition)).getMiddle()
-                                    : Objects.requireNonNull(parsed(condition)).get());
+                    item.isLeft() ? item.getLeft() : (item.isMiddle() ? item.getMiddle() : item.get());
         }
 
         AggregationItem parsedAggItem = null;
-        if (!this.aggregation.isEmpty()) {
-            aggVisitor.visit(aggParser.comparison_expr());
+        if (this.aggregationTree != null) {
+            AggregationTraverseVisitor aggVisitor = new AggregationTraverseVisitor();
+            aggVisitor.visit(this.aggregationTree);
             parsedAggItem = aggVisitor.getAggregationItem();
         }
         return Pair.of(parsedConditionItem, parsedAggItem);
@@ -285,6 +384,7 @@ public class SigmaCondition {
                             ? AnyOneOf.rightVal((ConditionValueExpression) item)
                             : AnyOneOf.leftVal(item));
         }
-        return null;
+        throw new SigmaConditionError(
+                "Sigma condition token '" + token + "' is neither a detection nor a selector");
     }
 }

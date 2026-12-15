@@ -280,7 +280,13 @@ public class TransportIndexRuleAction
                                 ruleDoc.setDocumentId(AsyncIndexRulesAction.this.request.getDocumentId());
                                 ruleDoc.setSpace(AsyncIndexRulesAction.this.request.getSpace());
                                 AsyncIndexRulesAction.this.indexRule(ruleDoc, fieldMappings);
-                            } catch (IOException | SigmaError | CompositeSigmaErrors e) {
+                            } catch (SigmaError e) {
+                                // The rule's content is at fault, for example a condition that names an
+                                // undefined detection: a bad request, like the errors fromYaml collects.
+                                CompositeSigmaErrors errors = new CompositeSigmaErrors();
+                                errors.addError(e);
+                                AsyncIndexRulesAction.this.onFailures(errors);
+                            } catch (IOException | CompositeSigmaErrors e) {
                                 AsyncIndexRulesAction.this.onFailures(e);
                             }
                         }
