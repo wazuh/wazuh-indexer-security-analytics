@@ -935,6 +935,66 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         Assert.assertEquals(0L, this.service.getDroppedCount());
     }
 
+    /** The ERROR of a bulk with dropped writes says which limit ran out, and how many for each. */
+    public void testDroppedBulk_errorNamesTheLimitThatRanOut() throws Exception {
+        try (MockLogAppender appender =
+                MockLogAppender.createForLoggers(LogManager.getLogger(WazuhEnrichedFindingService.class))) {
+            LoggedLines errors = new LoggedLines(Level.ERROR);
+            appender.addExpectation(errors);
+            this.service.setMaxPendingRetries(2);
+            this.sendQueued("a-1", "a-2", "a-3");
+            this.sentBulks.get(0).listener().onFailure(WazuhEnrichedFindingServiceTests.rejectedBulk());
+            Assert.assertEquals(1, errors.lines.size());
+            MatcherAssert.assertThat(
+                    errors.lines.get(0),
+                    containsString(
+                            "dropped 1 of 3 findings: 0 out of attempts (limit of 5 resends), 1 with the retry queue full (limit of 2 writes)"));
+
+            this.service.setMaxRetries(0);
+            this.inlineFailure = WazuhEnrichedFindingServiceTests.rejectedBulk();
+            this.invokePrivate("periodicFlush");
+            Assert.assertEquals(2, errors.lines.size());
+            MatcherAssert.assertThat(
+                    errors.lines.get(1),
+                    containsString(
+                            "dropped 2 of 2 findings: 2 out of attempts (limit of 0 resends), 0 with the retry queue full (limit of 2 writes)"));
+        }
+    }
+
+    /**
+     * Each dropped item of a bulk response says which limit ran out; a permanent failure has none.
+     */
+    public void testDroppedItem_errorNamesTheLimitThatRanOut() throws Exception {
+        try (MockLogAppender appender =
+                MockLogAppender.createForLoggers(LogManager.getLogger(WazuhEnrichedFindingService.class))) {
+            LoggedLines errors = new LoggedLines(Level.ERROR);
+            appender.addExpectation(errors);
+            this.service.setMaxPendingRetries(1);
+            this.sendQueued("a-1", "a-2", "a-3");
+            this.respond(
+                    0,
+                    WazuhEnrichedFindingServiceTests.failedItem(0, "a-1", RestStatus.TOO_MANY_REQUESTS),
+                    WazuhEnrichedFindingServiceTests.failedItem(1, "a-2", RestStatus.TOO_MANY_REQUESTS),
+                    WazuhEnrichedFindingServiceTests.failedItem(2, "a-3", RestStatus.BAD_REQUEST));
+            Assert.assertEquals(1, errors.lines.size());
+            MatcherAssert.assertThat(errors.lines.get(0), containsString("dropped 2 findings"));
+            MatcherAssert.assertThat(
+                    errors.lines.get(0),
+                    containsString("a-2: java.lang.IllegalStateException: failed (retry queue full)"));
+            MatcherAssert.assertThat(
+                    errors.lines.get(0), containsString("a-3: java.lang.IllegalStateException: failed]"));
+
+            this.service.setMaxRetries(0);
+            this.sendQueued("b-1");
+            this.respond(
+                    1, WazuhEnrichedFindingServiceTests.failedItem(0, "b-1", RestStatus.TOO_MANY_REQUESTS));
+            Assert.assertEquals(2, errors.lines.size());
+            MatcherAssert.assertThat(
+                    errors.lines.get(1),
+                    containsString("b-1: java.lang.IllegalStateException: failed (out of attempts)"));
+        }
+    }
+
     /** Statuses and causes that clear up on their own are retried; the rest are not. */
     public void testIsRetryable() {
         assertTrue(WazuhEnrichedFindingService.isRetryable(RestStatus.TOO_MANY_REQUESTS, null));

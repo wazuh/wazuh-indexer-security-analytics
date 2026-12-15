@@ -1298,8 +1298,9 @@ public class WazuhEnrichedFindingService implements Closeable {
                 failures.add(item.getId() + ": " + item.getFailureMessage());
             } else {
                 rejected |= WazuhEnrichedFindingService.isRejection(failure.getCause());
-                if (!this.retry(batch.get(item.getItemId()))) {
-                    failures.add(item.getId() + ": " + item.getFailureMessage());
+                RetryOutcome outcome = this.retry(batch.get(item.getItemId()));
+                if (outcome != RetryOutcome.QUEUED) {
+                    failures.add(item.getId() + ": " + item.getFailureMessage() + " (" + outcome.limit + ")");
                 }
             }
         }
@@ -1325,24 +1326,33 @@ public class WazuhEnrichedFindingService implements Closeable {
     private void handleBulkFailure(List<PendingWrite> batch, Exception e) {
         Throwable cause = ExceptionsHelper.unwrapCause(e);
         if (WazuhEnrichedFindingService.isRetryable(ExceptionsHelper.status(cause), cause)) {
-            int dropped = 0;
+            int outOfAttempts = 0;
+            int queueFull = 0;
             for (PendingWrite write : batch) {
-                if (!this.retry(write)) {
-                    dropped++;
+                RetryOutcome outcome = this.retry(write);
+                if (outcome == RetryOutcome.OUT_OF_ATTEMPTS) {
+                    outOfAttempts++;
+                } else if (outcome == RetryOutcome.QUEUE_FULL) {
+                    queueFull++;
                 }
             }
             if (WazuhEnrichedFindingService.isRejection(cause)) {
                 this.pauseWritesIfBacklogged();
             }
+            int dropped = outOfAttempts + queueFull;
             if (dropped == 0) {
                 log.warn("Bulk indexing of enriched findings failed, will retry: {}", cause.toString());
                 return;
             }
             this.droppedCount.addAndGet(dropped);
             log.error(
-                    "Bulk indexing of enriched findings failed, dropped {} of {} findings",
+                    "Bulk indexing of enriched findings failed, dropped {} of {} findings: {} out of attempts (limit of {} resends), {} with the retry queue full (limit of {} writes)",
                     dropped,
                     batch.size(),
+                    outOfAttempts,
+                    this.maxRetries,
+                    queueFull,
+                    this.maxPendingRetries,
                     e);
             return;
         }
@@ -1353,20 +1363,34 @@ public class WazuhEnrichedFindingService implements Closeable {
     /**
      * Puts a write back on {@link #retryQueue} for the next periodic flush.
      *
-     * @return {@code false} if the write is out of attempts or the queue is full, in which case the
-     *     caller drops it
+     * @return {@link RetryOutcome#QUEUED}, or the limit that ran out, in which case the caller drops
+     *     the write
      */
-    private boolean retry(PendingWrite write) {
+    private RetryOutcome retry(PendingWrite write) {
         if (write.attempts() >= this.maxRetries) {
-            return false;
+            return RetryOutcome.OUT_OF_ATTEMPTS;
         }
         if (this.retryQueueSize.incrementAndGet() > this.maxPendingRetries) {
             this.retryQueueSize.decrementAndGet();
-            return false;
+            return RetryOutcome.QUEUE_FULL;
         }
         this.retryQueue.add(new PendingWrite(write.request(), write.attempts() + 1));
         this.retriedCount.incrementAndGet();
-        return true;
+        return RetryOutcome.QUEUED;
+    }
+
+    /** What {@link #retry} did with a write: queued it, or the limit that ran out. */
+    private enum RetryOutcome {
+        QUEUED(null),
+        OUT_OF_ATTEMPTS("out of attempts"),
+        QUEUE_FULL("retry queue full");
+
+        /** How the limit that ran out is named in the log, {@code null} for a queued write. */
+        final String limit;
+
+        RetryOutcome(String limit) {
+            this.limit = limit;
+        }
     }
 
     /**
