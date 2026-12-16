@@ -25,6 +25,7 @@ import org.opensearch.securityanalytics.SecurityAnalyticsPlugin;
 import org.opensearch.securityanalytics.SecurityAnalyticsRestTestCase;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.rest.OpenSearchRestTestCase;
+import org.junit.Assert;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -362,6 +363,82 @@ public class UpdateFindingsIT extends SecurityAnalyticsRestTestCase {
             fail("Expected 400 for exceeding max bulk items");
         } catch (ResponseException e) {
             assertEquals(HttpStatus.SC_BAD_REQUEST, e.getResponse().getStatusLine().getStatusCode());
+        }
+    }
+
+    /** An _id that is not a string should return 400, like a missing one. */
+    public void testUpdateFindings_nonStringId() throws IOException {
+        for (String id : List.of("123", "1.5", "true", "[\"abc\"]", "{\"a\": 1}")) {
+            this.assertElementRejected(
+                    "{\"_id\": " + id + ", \"_index\": \"test\", \"case\": {}}",
+                    "Element at index 0 is missing _id");
+        }
+    }
+
+    /** An _index that is not a string should return 400, like a missing one. */
+    public void testUpdateFindings_nonStringIndex() throws IOException {
+        for (String index : List.of("123", "1.5", "true", "[\"test\"]", "{\"a\": 1}")) {
+            this.assertElementRejected(
+                    "{\"_id\": \"abc\", \"_index\": " + index + ", \"case\": {}}",
+                    "Element at index 0 is missing _index");
+        }
+    }
+
+    /**
+     * A non-string _id in a later element should return 400 naming that element's position, and the
+     * valid element before it should not be written.
+     */
+    public void testUpdateFindings_nonStringIdInLaterElement() throws IOException {
+        String index = this.createFindingsIndex();
+        String docId = this.indexFindingDoc(index);
+        this.assertElementRejected(
+                "{\"_id\": \""
+                        + docId
+                        + "\", \"_index\": \""
+                        + index
+                        + "\", \"case\": {\"status\": \"acknowledged\"}},"
+                        + "{\"_id\": 123, \"_index\": \""
+                        + index
+                        + "\", \"case\": {}}",
+                "Element at index 1 is missing _id");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> wazuh = (Map<String, Object>) this.getDocSource(index, docId).get("wazuh");
+        Assert.assertFalse("wazuh.case should not be written", wazuh.containsKey("case"));
+    }
+
+    /** A null or blank _id or _index should return 400 with the same message as an absent one. */
+    public void testUpdateFindings_nullOrBlankIdAndIndex() throws IOException {
+        this.assertElementRejected(
+                "{\"_id\": null, \"_index\": \"test\", \"case\": {}}",
+                "Element at index 0 is missing _id");
+        this.assertElementRejected(
+                "{\"_id\": \" \", \"_index\": \"test\", \"case\": {}}",
+                "Element at index 0 is missing _id");
+        this.assertElementRejected(
+                "{\"_id\": \"abc\", \"_index\": null, \"case\": {}}",
+                "Element at index 0 is missing _index");
+        this.assertElementRejected(
+                "{\"_id\": \"abc\", \"_index\": \"\", \"case\": {}}",
+                "Element at index 0 is missing _index");
+    }
+
+    /**
+     * Helper: sends the given raw {@code findings} elements and asserts the endpoint rejects the
+     * request with a 400 and the expected message.
+     */
+    private void assertElementRejected(String elements, String expectedMessage) throws IOException {
+        try {
+            this.makePutRequest("{\"findings\": [" + elements + "]}");
+            Assert.fail("Expected 400 for " + elements);
+        } catch (ResponseException e) {
+            Assert.assertEquals(
+                    "Status for " + elements,
+                    HttpStatus.SC_BAD_REQUEST,
+                    e.getResponse().getStatusLine().getStatusCode());
+            Assert.assertEquals(
+                    "Message for " + elements,
+                    expectedMessage,
+                    OpenSearchRestTestCase.entityAsMap(e.getResponse()).get("message"));
         }
     }
 
