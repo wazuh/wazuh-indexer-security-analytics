@@ -21,6 +21,7 @@ import org.apache.hc.core5.http.io.entity.StringEntity;
 import org.apache.hc.core5.http.message.BasicHeader;
 import org.opensearch.client.Request;
 import org.opensearch.client.Response;
+import org.opensearch.client.ResponseException;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.search.SearchHit;
 import org.opensearch.securityanalytics.SecurityAnalyticsPlugin;
@@ -46,6 +47,26 @@ import java.util.function.BooleanSupplier;
 import static org.opensearch.securityanalytics.TestHelpers.*;
 
 public class CorrelationEngineRestApiIT extends SecurityAnalyticsRestTestCase {
+
+    @SuppressWarnings("unchecked")
+    public void testSearchCorrelatedFindingsOfUnknownFindingIsNotFound() throws IOException {
+        ResponseException exception =
+                Assert.assertThrows(
+                        ResponseException.class,
+                        () ->
+                                this.searchCorrelatedFindings(
+                                        "finding-that-does-not-exist", "windows", 300000L, 10));
+        Map<String, Object> body = OpenSearchRestTestCase.entityAsMap(exception.getResponse());
+        Assert.assertEquals(
+                body.toString(),
+                HttpStatus.SC_NOT_FOUND,
+                exception.getResponse().getStatusLine().getStatusCode());
+        Map<String, Object> error = (Map<String, Object>) body.get("error");
+        Assert.assertEquals("status_exception", error.get("type"));
+        Assert.assertEquals(
+                "Finding with id finding-that-does-not-exist is not found for detector type windows",
+                error.get("reason"));
+    }
 
     // TODO: Disabled due to commented-out REST endpoints. Re-enable when endpoints are restored.
     @AwaitsFix(bugUrl = "")
