@@ -43,6 +43,12 @@ public class SigmaString implements SigmaType {
 
     private List<AnyOneOf<String, Character, Placeholder>> sOpt;
 
+    /**
+     * Whether the value is matched with its case, as the Sigma {@code cased} modifier asks. Values
+     * are matched whatever their case otherwise.
+     */
+    private boolean cased;
+
     public SigmaString(String s) {
         if (s == null) {
             s = "";
@@ -376,13 +382,31 @@ public class SigmaString implements SigmaType {
         return original;
     }
 
+    /**
+     * Tells whether the value is matched with its case.
+     *
+     * @return true when the Sigma {@code cased} modifier applies to the value.
+     */
+    public boolean isCased() {
+        return this.cased;
+    }
+
+    /**
+     * Sets whether the value is matched with its case.
+     *
+     * @param cased true to match the value with its case, as the Sigma {@code cased} modifier asks.
+     */
+    public void setCased(boolean cased) {
+        this.cased = cased;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         SigmaString that = (SigmaString) o;
 
-        if (sOpt.size() != that.sOpt.size()) {
+        if (this.cased != that.cased || sOpt.size() != that.sOpt.size()) {
             return false;
         }
 
