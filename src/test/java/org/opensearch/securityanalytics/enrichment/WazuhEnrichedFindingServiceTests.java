@@ -813,7 +813,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
     /**
      * A bulk the node rejects as a whole, as the coordinating indexing-pressure limit does, is
      * absorbed by the retry queue while it is under half full: the next bulk goes out. Once it is
-     * half full, new writes and new reads wait for the next flush, which resends first.
+     * half full, new writes and new reads wait until a flush resends a bulk and it is accepted.
      */
     public void testRejectedBulk_holdsNewWritesAndReadsOnceTheRetryQueueIsHalfFull()
             throws Exception {
@@ -832,16 +832,25 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         Assert.assertTrue("No read starts before the next flush", this.sentMultiGets.isEmpty());
 
         this.invokePrivate("periodicFlush");
-        Assert.assertEquals(4, this.sentBulks.size());
+        Assert.assertEquals("The flush sends the resend and nothing else", 3, this.sentBulks.size());
         Assert.assertEquals(
                 List.of("busy-1", "busy-2"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(2)));
+        Assert.assertTrue("No read starts before the resend is accepted", this.sentMultiGets.isEmpty());
+
+        this.respond(2);
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals(4, this.sentBulks.size());
         Assert.assertEquals(
                 List.of("new-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(3)));
         Assert.assertEquals(1, this.sentMultiGets.size());
     }
 
-    /** An item rejected on the node that holds the shard holds new writes the same way. */
-    public void testRejectedItem_holdsNewWritesUntilNextFlush() throws Exception {
+    /**
+     * An item rejected on the node that holds the shard holds new writes the same way. The rejection
+     * comes back in the bulk response, after the flush that sent the resend, so the flush does not
+     * lift the pause on its own: new writes wait flush after flush, until a resend is accepted.
+     */
+    public void testRejectedItem_holdsNewWritesUntilAResendIsAccepted() throws Exception {
         this.service.setMaxPendingRetries(2);
         this.sendQueued("busy-1");
         this.respond(0, WazuhEnrichedFindingServiceTests.rejectedItem(0, "busy-1"));
@@ -850,11 +859,21 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         Assert.assertEquals("No bulk is sent before the next flush", 1, this.sentBulks.size());
 
         this.invokePrivate("periodicFlush");
-        Assert.assertEquals(3, this.sentBulks.size());
+        Assert.assertEquals("The flush sends the resend and nothing else", 2, this.sentBulks.size());
         Assert.assertEquals(
                 List.of("busy-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(1)));
+        this.respond(1, WazuhEnrichedFindingServiceTests.rejectedItem(0, "busy-1"));
+
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals("Rejected again: still only the resend", 3, this.sentBulks.size());
         Assert.assertEquals(
-                List.of("new-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(2)));
+                List.of("busy-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(2)));
+        this.respond(2);
+
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals(4, this.sentBulks.size());
+        Assert.assertEquals(
+                List.of("new-1"), WazuhEnrichedFindingServiceTests.ids(this.sentBulks.get(3)));
     }
 
     /**

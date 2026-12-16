@@ -176,10 +176,11 @@ public class WazuhEnrichedFindingService implements Closeable {
 
     /**
      * Set when a write is rejected by a node shedding load while {@link #retryQueue} is at least half
-     * full, cleared by the next periodic flush before it resends that queue. While it is set, no bulk
-     * of new writes is sent and {@link #processQueue} starts no batch, so the findings that arrive
-     * wait in {@link #findingsQueue} instead of filling the retry queue with writes the node is
-     * rejecting. Below that level the retry queue absorbs the rejected writes and nothing waits.
+     * full. Cleared when a resend comes back without a rejection, or by a periodic flush that finds
+     * no write to resend. While it is set, no bulk of new writes is sent and {@link #processQueue}
+     * starts no batch, so the findings that arrive wait in {@link #findingsQueue} instead of filling
+     * the retry queue with writes the node is rejecting. Below that level the retry queue absorbs the
+     * rejected writes and nothing waits.
      */
     private volatile boolean writesPaused;
 
@@ -1160,19 +1161,17 @@ public class WazuhEnrichedFindingService implements Closeable {
     }
 
     /**
-     * Called by the periodic schedule to lift a pause of the writes, start a round of resends of the
-     * writes waiting for a retry, flush leftover index requests, queue again the findings waiting to
-     * read their events, lift a pause of the reads, and process queued findings. Retries go first: a
-     * bulk can fail inline (a cluster block is rejected before the request leaves the node), and its
-     * writes would otherwise be resent in the same tick, without waiting a flush interval. The same
-     * holds for reads, which can fail inline when {@link #processQueue} sends them. The first resend
-     * also probes a node that was rejecting writes: rejected inline with the retry queue still at
-     * least half full, it sets {@link #writesPaused} back, so this flush sends no new write and
-     * starts no batch.
+     * Called by the periodic schedule to start a round of resends of the writes waiting for a retry,
+     * flush leftover index requests, queue again the findings waiting to read their events, lift a
+     * pause of the reads, and process queued findings. Retries go first: a bulk can fail inline (a
+     * cluster block is rejected before the request leaves the node), and its writes would otherwise
+     * be resent in the same tick, without waiting a flush interval. The same holds for reads, which
+     * can fail inline when {@link #processQueue} sends them. While {@link #writesPaused} is set, the
+     * flush resends at most one bulk and sends nothing else: no new write goes out and no batch
+     * starts until a resend is accepted, or a flush finds no write to resend.
      */
     private void periodicFlush() {
         this.reportRejections();
-        this.writesPaused = false;
         this.resendRetries();
         this.drainAndFlush();
         this.requeueReads();
@@ -1217,8 +1216,8 @@ public class WazuhEnrichedFindingService implements Closeable {
     /**
      * Drains all pending index requests from the queue and fires a single bulk request. Safe to call
      * concurrently: {@link ConcurrentLinkedQueue#poll()} guarantees each item is delivered to exactly
-     * one caller. Sends nothing while {@link #writesPaused} is set: the requests stay queued for the
-     * periodic flush that lifts the pause.
+     * one caller. Sends nothing while {@link #writesPaused} is set: the requests stay queued until
+     * the pause is lifted.
      */
     private void drainAndFlush() {
         if (this.writesPaused) {
@@ -1239,7 +1238,7 @@ public class WazuhEnrichedFindingService implements Closeable {
      * rest of the queue follows when the probe comes back without a rejection, see {@link
      * #afterProbe}. Only writes queued before this call are sent in the round: a write that fails
      * again lands back on the queue for the next flush. Does nothing while the previous round still
-     * runs.
+     * runs. With no write to resend, it lifts a pause of the writes: the next new write is the probe.
      */
     private void resendRetries() {
         if (!this.resending.compareAndSet(false, true)) {
@@ -1248,6 +1247,7 @@ public class WazuhEnrichedFindingService implements Closeable {
         int queued = this.retryQueueSize.get();
         List<PendingWrite> probe = this.pollRetries(Math.min(queued, this.bulkBatchSize));
         if (probe.isEmpty()) {
+            this.writesPaused = false;
             this.resending.set(false);
             return;
         }
@@ -1265,14 +1265,19 @@ public class WazuhEnrichedFindingService implements Closeable {
      * Ends or continues a round of resends once its probe is answered. A probe rejected by a node
      * shedding load ends the round: its writes are back on the queue with one more attempt, and the
      * writes not sent stay queued, in order and without spending an attempt, for the next flush to
-     * probe again. Any other answer sends the rest of the round from the {@code GENERIC} pool, as the
-     * flush does, and not from the thread that delivered the answer.
+     * probe again. Any other answer lifts a pause of the writes and sends the rest of the round from
+     * the {@code GENERIC} pool, as the flush does, and not from the thread that delivered the answer.
      *
      * @param rejected whether the probe was rejected
      * @param rest number of writes of the round still on the queue
      */
     private void afterProbe(boolean rejected, int rest) {
-        if (rejected || rest == 0) {
+        if (rejected) {
+            this.resending.set(false);
+            return;
+        }
+        this.writesPaused = false;
+        if (rest == 0) {
             this.resending.set(false);
             return;
         }
