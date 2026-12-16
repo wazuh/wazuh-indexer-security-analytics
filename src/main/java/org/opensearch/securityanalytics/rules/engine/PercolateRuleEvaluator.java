@@ -125,9 +125,7 @@ public class PercolateRuleEvaluator {
     /**
      * A parsed rule together with the YAML it came from.
      *
-     * <p>The body is kept because describing a matched rule's conditions needs a second parse: {@code
-     * SigmaCondition#parsed} drives a one-shot ANTLR parser, and compiling the rule consumes the one
-     * belonging to the instance being percolated.
+     * <p>The body is kept because describing a matched rule's conditions parses it again.
      *
      * @param rule the parsed rule.
      * @param body the YAML it was parsed from.
@@ -824,9 +822,7 @@ public class PercolateRuleEvaluator {
     /**
      * Collects the conditions of a matched rule that can be checked on their own.
      *
-     * <p>The rule is parsed afresh from its body: {@code SigmaCondition#parsed} drives a one-shot
-     * ANTLR parser, and compiling the rule consumed the one belonging to the instance that was
-     * percolated.
+     * <p>The rule is parsed afresh from its body.
      *
      * <p>Only the first detection condition is walked, because that is the only one a deployed
      * detector runs, and negated branches are skipped: the rule matched, so a negated branch is one

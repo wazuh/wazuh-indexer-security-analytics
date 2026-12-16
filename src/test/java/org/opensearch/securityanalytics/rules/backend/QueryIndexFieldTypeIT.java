@@ -18,6 +18,8 @@ package org.opensearch.securityanalytics.rules.backend;
 
 import org.opensearch.client.Request;
 import org.opensearch.client.Response;
+import org.opensearch.common.xcontent.XContentFactory;
+import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.securityanalytics.SecurityAnalyticsRestTestCase;
 import org.opensearch.securityanalytics.config.monitors.DetectorMonitorConfig;
 import org.opensearch.securityanalytics.rules.objects.SigmaRule;
@@ -26,6 +28,7 @@ import org.opensearch.securityanalytics.util.RuleTopicIndices;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -235,6 +238,97 @@ public class QueryIndexFieldTypeIT extends SecurityAnalyticsRestTestCase {
     }
 
     /**
+     * Sigma matches strings whatever their case, for every selection shape a rule compiles to.
+     *
+     * <p>The query index lowercases the field and, because the query parser runs the value through
+     * the same analysis, the compiled value as well. This is the shape of the field report on the
+     * issue: a Standard rule written in lowercase and an event whose command line is not.
+     */
+    public void testValuesMatchWhateverTheirCase() throws Exception {
+        String commandLine = "powershell.exe -EncodedCommand SQBFAFgA";
+        List<String> selections =
+                List.of(
+                        FIELD + "|contains: \"-encodedcommand\"",
+                        FIELD + "|contains: \"-ENCODEDCOMMAND\"",
+                        FIELD + "|startswith: \"PowerShell.EXE\"",
+                        FIELD + "|endswith: \"sqbfafga\"",
+                        FIELD + ": \"POWERSHELL.EXE -encodedcommand SQBFAFGA\"",
+                        FIELD + ": \"powershell.exe*sqbfafga\"");
+
+        for (String selection : selections) {
+            String query = compile(selection);
+            for (String type : STRING_TYPES) {
+                assertEquals(
+                        "[" + selection + "] must match a " + type + " field whatever its case",
+                        1L,
+                        percolate(type, query, commandLine));
+            }
+        }
+    }
+
+    /**
+     * A value with a space matches whatever its case: the placeholder and the lowercasing compose.
+     */
+    public void testAValueWithASpaceMatchesWhateverItsCase() throws Exception {
+        String contains = compile(FIELD + "|contains: \"invoke webrequest\"");
+        String exact = compile(FIELD + ": \"POWERSHELL INVOKE WEBREQUEST\"");
+
+        for (String type : STRING_TYPES) {
+            assertEquals(type, 1L, percolate(type, contains, SPACED_COMMAND_LINE));
+            assertEquals(type, 1L, percolate(type, exact, SPACED_COMMAND_LINE));
+        }
+    }
+
+    /**
+     * The cased modifier matches the case-preserving sub-field, for every modifier it combines with.
+     */
+    public void testCasedValuesMatchOnlyTheirCase() throws Exception {
+        List<String> values = List.of("x -EncodedCommand y", "x -encodedcommand y");
+        Map<String, List<Integer>> expected =
+                Map.of(
+                        FIELD + "|contains|cased: \"-EncodedCommand\"", List.of(0),
+                        FIELD + "|cased|contains: \"-encodedcommand\"", List.of(1),
+                        FIELD + "|cased: \"x -EncodedCommand y\"", List.of(0),
+                        FIELD + "|startswith|cased: \"x -Enc\"", List.of(0),
+                        FIELD + "|endswith|cased: \"command y\"", List.of(1));
+
+        for (Map.Entry<String, List<Integer>> entry : expected.entrySet()) {
+            String query = compile(entry.getKey());
+            for (String type : STRING_TYPES) {
+                assertEquals(
+                        "[" + entry.getKey() + "] on a " + type + " field",
+                        entry.getValue(),
+                        percolateBatch(type, query, values));
+            }
+        }
+    }
+
+    /**
+     * A regular expression is case-sensitive, as Sigma defines it, and the i flag makes it match
+     * whatever the case. The hand-folded classes the Standard rules use keep working either way.
+     */
+    public void testRegularExpressionsAreCaseSensitiveUnlessFlaggedI() throws Exception {
+        List<String> values = List.of("run -EncodedCommand", "run -encodedcommand");
+        Map<String, List<Integer>> expected =
+                Map.of(
+                        FIELD + "|re: \"-Encoded\"", List.of(0),
+                        FIELD + "|re|i: \"-ENCODED\"", List.of(0, 1),
+                        FIELD + "|re: \"-[eE]ncodedCommand\"", List.of(0),
+                        FIELD + "|re: \"-[eE][nN][cC][oO][dD][eE][dD]\"", List.of(0, 1),
+                        FIELD + "|re|i: \"[A-Z]ncodedcommand$\"", List.of(0, 1));
+
+        for (Map.Entry<String, List<Integer>> entry : expected.entrySet()) {
+            String query = compile(entry.getKey());
+            for (String type : STRING_TYPES) {
+                assertEquals(
+                        "[" + entry.getKey() + "] on a " + type + " field",
+                        entry.getValue(),
+                        percolateBatch(type, query, values));
+            }
+        }
+    }
+
+    /**
      * Compiles a one-selection Sigma rule the way a detector does.
      *
      * @param selection the {@code field: value} line of the rule's {@code sel} block.
@@ -334,18 +428,22 @@ public class QueryIndexFieldTypeIT extends SecurityAnalyticsRestTestCase {
      * @param type the source field's mapping type.
      */
     private void createQueryIndex(String index, String type) throws IOException {
-        StringBuilder field = new StringBuilder("{\"type\":\"" + type + "\"");
+        Map<String, Object> fieldProps = new HashMap<>();
+        fieldProps.put("type", type);
         if ("keyword".equals(type)) {
             // What the WCS emits for a bounded string field, and the ceiling that started all this.
-            field.append(",\"ignore_above\":1024");
+            fieldProps.put("ignore_above", 1024);
         }
         // Deliberately not asserted: a type with no overlay is mapped bare, exactly as the query
         // index would map it, so the failure this test reports is the silent zero-match a detector
         // would suffer rather than a missing map entry. RuleTopicIndicesTests covers the map itself.
-        Map<String, String> overlay =
-                DetectorMonitorConfig.getRuleIndexMappingsByType().getOrDefault(type, Map.of());
-        overlay.forEach((key, val) -> field.append(",\"").append(key).append("\":").append(quote(val)));
-        field.append("}");
+        // The field gets the case-preserving sub-field, as alerting gives it to a field that a query
+        // names with it.
+        DetectorMonitorConfig.applyRuleIndexMapping(fieldProps, true);
+        String field;
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            field = builder.map(fieldProps).toString();
+        }
 
         Request create = new Request("PUT", "/" + index);
         create.setJsonEntity(

@@ -397,7 +397,8 @@ public class QueryBackendTests extends OpenSearchTestCase {
                                         + "                    fieldA1|re: pat.*tern\"foo\"bar\n"
                                         + "                condition: sel",
                                 false));
-        Assert.assertEquals("mappedA: /.*(pat.*tern\\\"foo\\\"bar).*/", queries.get(0).toString());
+        Assert.assertEquals(
+                "mappedA.cased: /.*(pat.*tern\\\"foo\\\"bar).*/", queries.get(0).toString());
     }
 
     public void testConvertValueRegexUnbound() throws IOException, SigmaError, CompositeSigmaErrors {
@@ -1231,7 +1232,7 @@ public class QueryBackendTests extends OpenSearchTestCase {
                                         + "                condition: 1 of select*",
                                 false));
         Assert.assertEquals(
-                "(Image: \"\\/usr\\/bin\\/find\") OR (Image: \"\\/tree\") OR (Image: \"\\/usr\\/bin\\/mdfind\") OR ((Image: \"\\/usr\\/bin\\/file\") AND (CommandLine: /.*((.){200,}).*/)) OR ((Image: \"\\/bin\\/ls\") AND (CommandLine: *\\-R*))",
+                "(Image: \"\\/usr\\/bin\\/find\") OR (Image: \"\\/tree\") OR (Image: \"\\/usr\\/bin\\/mdfind\") OR ((Image: \"\\/usr\\/bin\\/file\") AND (CommandLine.cased: /.*((.){200,}).*/)) OR ((Image: \"\\/bin\\/ls\") AND (CommandLine: *\\-R*))",
                 queries.get(0).toString());
     }
 
@@ -1696,13 +1697,13 @@ public class QueryBackendTests extends OpenSearchTestCase {
      */
     public void testConvertValueRegexAnchoredStart()
             throws IOException, SigmaError, CompositeSigmaErrors {
-        Assert.assertEquals("mappedA: /(Repair).*/", firstQuery("fieldA1|re: '^Repair'"));
+        Assert.assertEquals("mappedA.cased: /(Repair).*/", firstQuery("fieldA1|re: '^Repair'"));
     }
 
     /** A pattern anchored at both ends is already a whole-term match and needs no padding. */
     public void testConvertValueRegexAnchoredBothEnds()
             throws IOException, SigmaError, CompositeSigmaErrors {
-        Assert.assertEquals("mappedA: /Repair/", firstQuery("fieldA1|re: '^Repair$'"));
+        Assert.assertEquals("mappedA.cased: /Repair/", firstQuery("fieldA1|re: '^Repair$'"));
     }
 
     /** An escaped dollar is a character to match, not an anchor, so the trailing padding stays. */
@@ -1710,7 +1711,7 @@ public class QueryBackendTests extends OpenSearchTestCase {
             throws IOException, SigmaError, CompositeSigmaErrors {
         // The dollar stays a character to match, and the backslash before it is doubled the way this
         // backend escapes every backslash in a pattern.
-        Assert.assertEquals("mappedA: /.*(cost\\\\$).*/", firstQuery("fieldA1|re: 'cost\\$'"));
+        Assert.assertEquals("mappedA.cased: /.*(cost\\\\$).*/", firstQuery("fieldA1|re: 'cost\\$'"));
     }
 
     /**
@@ -1719,13 +1720,13 @@ public class QueryBackendTests extends OpenSearchTestCase {
      */
     public void testConvertValueRegexAlternationIsGrouped()
             throws IOException, SigmaError, CompositeSigmaErrors {
-        Assert.assertEquals("mappedA: /.*(foo|bar).*/", firstQuery("fieldA1|re: 'foo|bar'"));
+        Assert.assertEquals("mappedA.cased: /.*(foo|bar).*/", firstQuery("fieldA1|re: 'foo|bar'"));
     }
 
     /** A pattern that is nothing but an anchor constrains nothing a whole-term match can express. */
     public void testConvertValueRegexAnchorOnly()
             throws IOException, SigmaError, CompositeSigmaErrors {
-        Assert.assertEquals("mappedA: /.*/", firstQuery("fieldA1|re: '^'"));
+        Assert.assertEquals("mappedA.cased: /.*/", firstQuery("fieldA1|re: '^'"));
     }
 
     /** De Morgan's rewrite of a comparison negates the range clause, not a bare token sequence. */

@@ -19,15 +19,19 @@ package org.opensearch.securityanalytics.resthandler;
 import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.HttpEntity;
 import org.apache.hc.core5.http.io.entity.StringEntity;
+import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.securityanalytics.SecurityAnalyticsPlugin;
 import org.opensearch.securityanalytics.SecurityAnalyticsRestTestCase;
+import org.opensearch.test.rest.OpenSearchRestTestCase;
 import org.junit.Assert;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * The write handlers that parse a request body must answer a body only the client could have
@@ -60,6 +64,36 @@ public class MalformedRequestBodyRestApiIT extends SecurityAnalyticsRestTestCase
     /** Bodies that the parser cannot even read as a document of the declared media type. */
     private static final List<String> UNPARSEABLE =
             List.of("[]", "\"a string\"", "42", "null", "{", "{\"name\":");
+
+    /** Bodies whose detector has no input. */
+    private static final List<String> NO_INPUT_BODIES =
+            List.of(
+                    MalformedRequestBodyRestApiIT.detectorBody("[]"),
+                    MalformedRequestBodyRestApiIT.detectorBody(null));
+
+    /** Bodies whose detector has an input that names no index. */
+    private static final List<String> NO_INDEX_BODIES =
+            List.of(
+                    MalformedRequestBodyRestApiIT.detectorBody("[{\"detector_input\":{}}]"),
+                    MalformedRequestBodyRestApiIT.detectorBody(
+                            "[{\"detector_input\":{\"description\":\"d\",\"indices\":[],"
+                                    + "\"custom_rules\":[],\"pre_packaged_rules\":[]}}]"),
+                    MalformedRequestBodyRestApiIT.detectorBody(
+                            "[{\"detector_input\":{\"description\":\"d\","
+                                    + "\"custom_rules\":[],\"pre_packaged_rules\":[]}}]"));
+
+    /**
+     * Returns a detector body that is complete except for its inputs.
+     *
+     * @param inputs the JSON of the {@code inputs} field, or {@code null} to leave the field out
+     * @return the body
+     */
+    private static String detectorBody(String inputs) {
+        return "{\"name\":\"abcdef\",\"detector_type\":\"windows\",\"enabled\":false,"
+                + "\"schedule\":{\"period\":{\"interval\":1,\"unit\":\"MINUTES\"}},"
+                + (inputs == null ? "" : "\"inputs\":" + inputs + ",")
+                + "\"triggers\":[]}";
+    }
 
     private HttpEntity json(String body) {
         return new StringEntity(body, ContentType.APPLICATION_JSON);
@@ -183,5 +217,46 @@ public class MalformedRequestBodyRestApiIT extends SecurityAnalyticsRestTestCase
         Assert.assertTrue(
                 "the reason should name the trigger and the type, got: " + response,
                 response.contains("Trigger [trig] has unsupported detection type [not_a_real_type]"));
+    }
+
+    /**
+     * A detector with no input, or with an input that names no index, cannot be created or updated.
+     * It used to start the create or update pipeline, which then never answered and left a
+     * non-cancellable detector write task behind. It is answered with 400 instead, and no task is
+     * left.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDetectorWithoutInputsOrIndicesIsBadRequest() throws IOException {
+        for (String method : List.of("POST", "PUT")) {
+            String endpoint =
+                    "POST".equals(method)
+                            ? SecurityAnalyticsPlugin.DETECTOR_BASE_URI
+                            : SecurityAnalyticsPlugin.DETECTOR_BASE_URI + "/does-not-matter";
+            for (String body : NO_INPUT_BODIES) {
+                String response = this.assertBadRequest(method, endpoint, body);
+                Assert.assertTrue(response, response.contains("Detector must have at least one input"));
+            }
+            for (String body : NO_INDEX_BODIES) {
+                String response = this.assertBadRequest(method, endpoint, body);
+                Assert.assertTrue(
+                        response, response.contains("Detector input must have at least one index"));
+            }
+        }
+
+        Response tasks =
+                this.makeRequest(
+                        OpenSearchRestTestCase.client(),
+                        "GET",
+                        "/_tasks",
+                        Map.of("actions", "cluster:admin/opensearch/securityanalytics/detector/write"),
+                        null);
+        Map<String, Object> nodes =
+                (Map<String, Object>) OpenSearchRestTestCase.entityAsMap(tasks).get("nodes");
+        for (Object node : nodes.values()) {
+            Object nodeTasks = ((Map<String, Object>) node).get("tasks");
+            Assert.assertTrue(
+                    "detector write tasks left behind: " + nodeTasks,
+                    nodeTasks == null || ((Map<String, Object>) nodeTasks).isEmpty());
+        }
     }
 }

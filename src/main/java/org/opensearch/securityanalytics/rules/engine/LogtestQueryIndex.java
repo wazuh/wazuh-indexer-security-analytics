@@ -22,6 +22,7 @@ import org.opensearch.OpenSearchStatusException;
 import org.opensearch.ResourceAlreadyExistsException;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.admin.indices.mapping.get.GetMappingsRequest;
 import org.opensearch.action.admin.indices.mapping.get.GetMappingsResponse;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
@@ -32,6 +33,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.securityanalytics.config.monitors.DetectorMonitorConfig;
 import org.opensearch.securityanalytics.util.IndexUtils;
 import org.opensearch.securityanalytics.util.RuleTopicIndices;
@@ -193,17 +195,18 @@ public class LogtestQueryIndex {
             return;
         }
 
-        // The template carries rule_analyzer and rule_ws_normalizer, and it is otherwise only
-        // installed when a detector is created. Nothing guarantees that has happened: logtest is
-        // mostly used in the test space, which has no detector at all. Without the template the index
-        // would be created without the analyzers and every query over a keyword field would be
-        // rejected as "normalizer not found".
-        if (ruleTopicIndices.ruleTopicIndexTemplateExists()) {
+        // The template carries the rule analysis chains, and it is otherwise only installed when a
+        // detector is created or updated. Nothing guarantees that has happened: logtest is mostly
+        // used in the test space, which has no detector at all, and after an upgrade the template can
+        // still be the previous version's. Without the current template the index would be created
+        // without the analyzers and every query over a string field would be rejected as
+        // "normalizer not found".
+        if (ruleTopicIndices.ruleTopicIndexTemplateIsCurrent()) {
             collectMappingsAndPrepare(logType, sourceIndices, requiredFields, listener);
             return;
         }
-        // Installing the template is all that is needed, and all that is allowed: this runs on a
-        // user-facing endpoint, so it must not touch indices a detector owns.
+        // Installing the template, or putting the current one, is all that is needed, and all that is
+        // allowed: this runs on a user-facing endpoint, so it must not touch indices a detector owns.
         try {
             ruleTopicIndices.initRuleTopicIndexTemplate(
                     ActionListener.wrap(
@@ -328,11 +331,50 @@ public class LogtestQueryIndex {
         mappingProperties.put(RULE_ID_FIELD, Map.of(TYPE, "keyword"));
         mappingProperties.put(STORED_AT_FIELD, Map.of(TYPE, "date", "format", "epoch_millis"));
 
-        if (clusterService.state().metadata().hasIndex(indexName)) {
-            updateMappings(indexName, mappingProperties, listener);
+        IndexMetadata existing = this.clusterService.state().metadata().index(indexName);
+        if (existing != null) {
+            if (DetectorMonitorConfig.hasCaseInsensitiveAnalysis(existing.getSettings())) {
+                this.updateMappings(indexName, mappingProperties, listener);
+                return;
+            }
+            // Created before rules matched whatever their case: its analysis keeps the case and cannot
+            // change, and the mapping refuses the lowercasing chains. The index only caches queries,
+            // so it is created again from the current template.
+            log.info(
+                    "Recreating logtest query index [{}]: it predates case-insensitive rule matching",
+                    indexName);
+            this.client
+                    .admin()
+                    .indices()
+                    .delete(
+                            new DeleteIndexRequest(indexName),
+                            ActionListener.wrap(
+                                    deleted -> this.create(indexName, mappingProperties, listener),
+                                    e -> {
+                                        // A concurrent request deleted it first.
+                                        if (e instanceof IndexNotFoundException) {
+                                            this.create(indexName, mappingProperties, listener);
+                                            return;
+                                        }
+                                        listener.onFailure(e);
+                                    }));
             return;
         }
+        this.create(indexName, mappingProperties, listener);
+    }
 
+    /**
+     * Creates the percolator index with the given mappings, or brings its mappings up to date when a
+     * concurrent request created it first.
+     *
+     * @param indexName the percolator index name.
+     * @param mappingProperties the mapping properties of the index.
+     * @param listener notified with the prepared index.
+     */
+    private void create(
+            String indexName,
+            Map<String, Object> mappingProperties,
+            ActionListener<PreparedIndex> listener) {
         // Analysis settings are inherited from the detector query index template; only what the
         // template does not carry is set here.
         CreateIndexRequest createIndexRequest =
@@ -437,7 +479,7 @@ public class LogtestQueryIndex {
             }
         }
         declareFieldsFromDynamicTemplates(merged, requiredFields, dynamicTemplates);
-        applyAnalysisOverrides(merged);
+        LogtestQueryIndex.applyAnalysisOverrides(merged, requiredFields);
         return merged;
     }
 
@@ -647,32 +689,41 @@ public class LogtestQueryIndex {
 
     /**
      * Walks a mapping tree and merges {@link DetectorMonitorConfig#getRuleIndexMappingsByType()} into
-     * every leaf whose type has an override, which is what attaches {@code rule_analyzer} / {@code
-     * rule_ws_normalizer} — and with them whatever comparison semantics a detector's query index
+     * every leaf whose type has an override, which is what attaches {@code rule_ci_analyzer} / {@code
+     * rule_ci_normalizer} — and with them whatever comparison semantics a detector's query index
      * applies — to the copied fields.
      *
+     * <p>The fields the rules name also get the case-preserving {@code cased} sub-field that the
+     * {@code cased} modifier and {@code |re} match. A detector's query index has it only on the
+     * fields its queries name with it; here every field a rule names has it, which gives the same
+     * results and keeps the index independent of which rules were evaluated first.
+     *
      * @param properties the mapping subtree to rewrite in place.
+     * @param ruleFields the fields the compiled rule queries name, which get the {@code cased}
+     *     sub-field.
      */
-    @SuppressWarnings("unchecked")
-    static void applyAnalysisOverrides(Map<String, Object> properties) {
-        Map<String, Map<String, String>> overridesByType =
-                DetectorMonitorConfig.getRuleIndexMappingsByType();
+    static void applyAnalysisOverrides(Map<String, Object> properties, Set<String> ruleFields) {
+        LogtestQueryIndex.applyAnalysisOverrides(
+                properties, ruleFields == null ? Set.of() : ruleFields, "");
+    }
 
-        for (Object value : properties.values()) {
-            if (!(value instanceof Map)) {
+    @SuppressWarnings("unchecked")
+    private static void applyAnalysisOverrides(
+            Map<String, Object> properties, Set<String> ruleFields, String prefix) {
+        for (Map.Entry<String, Object> entry : properties.entrySet()) {
+            if (!(entry.getValue() instanceof Map)) {
                 continue;
             }
-            Map<String, Object> fieldProps = (Map<String, Object>) value;
+            Map<String, Object> fieldProps = (Map<String, Object>) entry.getValue();
             Object type = fieldProps.get(TYPE);
+            String path = prefix + entry.getKey();
 
             if (type != null && !NESTED.equals(type)) {
-                Map<String, String> overrides = overridesByType.get(type.toString());
-                if (overrides != null) {
-                    fieldProps.putAll(overrides);
-                }
+                DetectorMonitorConfig.applyRuleIndexMapping(fieldProps, ruleFields.contains(path));
             }
             if (fieldProps.get(PROPERTIES) instanceof Map) {
-                applyAnalysisOverrides((Map<String, Object>) fieldProps.get(PROPERTIES));
+                LogtestQueryIndex.applyAnalysisOverrides(
+                        (Map<String, Object>) fieldProps.get(PROPERTIES), ruleFields, path + ".");
             }
         }
     }

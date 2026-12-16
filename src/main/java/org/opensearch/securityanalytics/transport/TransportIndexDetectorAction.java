@@ -25,6 +25,7 @@ import org.opensearch.ResourceAlreadyExistsException;
 import org.opensearch.action.ActionRunnable;
 import org.opensearch.action.StepListener;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
@@ -35,6 +36,7 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.GroupedActionListener;
 import org.opensearch.action.support.HandledTransportAction;
+import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.WriteRequest.RefreshPolicy;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
@@ -144,6 +146,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class TransportIndexDetectorAction
@@ -172,6 +175,12 @@ public class TransportIndexDetectorAction
     static final String NO_COMPATIBLE_RULES_ERROR =
             "Detector must have at least one enabled rule matching its type. "
                     + "If all of its rules are disabled, enable one before saving.";
+
+    /** Error raised when a detector has no input. */
+    static final String NO_INPUTS_ERROR = "Detector must have at least one input";
+
+    /** Error raised when a detector input names no index. */
+    static final String NO_INPUT_INDICES_ERROR = "Detector input must have at least one index";
 
     static String validateSingleRuleSpace(Detector detector) {
         if (detector.getInputs().isEmpty()) {
@@ -386,6 +395,14 @@ public class TransportIndexDetectorAction
             return;
         }
 
+        // Checked before the max-detectors lock is taken and before any asynchronous step starts, so
+        // a detector that could never be created is refused without holding the lock.
+        String inputsError = TransportIndexDetectorAction.validateDetectorInputs(request.getDetector());
+        if (inputsError != null) {
+            listener.onFailure(new OpenSearchStatusException(inputsError, RestStatus.BAD_REQUEST));
+            return;
+        }
+
         // Prevent modification of standard detectors
         // Use the flag from the request object — thread context headers don't survive
         // cross-action client.execute() calls (context is stashed by the transport layer).
@@ -470,6 +487,28 @@ public class TransportIndexDetectorAction
                 }
             }
         }
+    }
+
+    /**
+     * Returns an error message if the detector has no input or an input names no index, or {@code
+     * null} otherwise.
+     *
+     * <p>The rules of a detector are imported for its first input, against the first index of that
+     * input, so a detector without them cannot be created or updated. The parser accepts an omitted
+     * or empty {@code inputs} and {@code indices}, as it also reads stored detectors, so they are
+     * rejected here.
+     */
+    static String validateDetectorInputs(Detector detector) {
+        List<DetectorInput> inputs = detector.getInputs();
+        if (inputs == null || inputs.isEmpty()) {
+            return NO_INPUTS_ERROR;
+        }
+        for (DetectorInput input : inputs) {
+            if (input.getIndices() == null || input.getIndices().isEmpty()) {
+                return NO_INPUT_INDICES_ERROR;
+            }
+        }
+        return null;
     }
 
     /**
@@ -1424,7 +1463,7 @@ public class TransportIndexDetectorAction
                                 detector.getAlertsHistoryIndexPattern(),
                                 DetectorMonitorConfig.getRuleIndexMappingsByType(),
                                 true),
-                        this.enableDetectorWithDedicatedQueryIndices,
+                        TransportIndexDetectorAction.hasDedicatedQueryIndex(detector),
                         null,
                         PLUGIN_OWNER_FIELD);
 
@@ -1564,7 +1603,7 @@ public class TransportIndexDetectorAction
                         triggers,
                         Map.of(),
                         new DataSources(
-                                this.enableDetectorWithDedicatedQueryIndices
+                                TransportIndexDetectorAction.hasDedicatedQueryIndex(detector)
                                         ? detector.getRuleIndex() + "_chained_findings"
                                         : detector.getRuleIndex(),
                                 detector.getFindingsIndex(),
@@ -1574,7 +1613,7 @@ public class TransportIndexDetectorAction
                                 detector.getAlertsHistoryIndexPattern(),
                                 DetectorMonitorConfig.getRuleIndexMappingsByType(),
                                 true),
-                        this.enableDetectorWithDedicatedQueryIndices,
+                        TransportIndexDetectorAction.hasDedicatedQueryIndex(detector),
                         true,
                         PLUGIN_OWNER_FIELD);
 
@@ -1933,6 +1972,137 @@ public class TransportIndexDetectorAction
         }
     }
 
+    /**
+     * Whether a detector percolates against a query index of its own, rather than the one its log
+     * type shares. The monitors of such a detector find the current backing index from the alias on
+     * every run, so they follow the detector when it moves to a new query index; on a shared query
+     * index they keep the backing index they indexed their queries in.
+     *
+     * @param detector the detector, with its query index set.
+     * @return true for a dedicated query index.
+     */
+    static boolean hasDedicatedQueryIndex(Detector detector) {
+        return TransportIndexDetectorAction.isDedicatedQueryIndex(detector.getRuleIndex());
+    }
+
+    /** Whether a query index alias is the dedicated one of a detector. */
+    private static boolean isDedicatedQueryIndex(String ruleIndex) {
+        return ruleIndex != null && ruleIndex.contains("optimized");
+    }
+
+    /**
+     * The query index for a detector that is created, or that moves off the query index its log type
+     * shares: a dedicated one when the setting asks for it, or when the shared one predates the
+     * case-insensitive analysis, since the mapping of a current monitor names analysis it does not
+     * have.
+     *
+     * @param logType the log type of the detector.
+     * @return the query index alias.
+     */
+    String newRuleIndex(String logType) {
+        String shared = DetectorMonitorConfig.getRuleIndex(logType);
+        if (this.enableDetectorWithDedicatedQueryIndices
+                || DetectorMonitorConfig.predatesCaseInsensitiveMatching(
+                        this.clusterService.state().metadata(), shared)) {
+            return DetectorMonitorConfig.getRuleIndexOptimized(logType);
+        }
+        return shared;
+    }
+
+    /** Where a stored detector keeps its query index. */
+    private static final String DETECTOR_RULE_INDEX_FIELD = "rule_topic_index";
+
+    /** More detectors than a cluster holds, so that one search reads them all. */
+    private static final int MAX_DETECTORS_READ = 10000;
+
+    /** The query index of a stored detector, from its source, or null. */
+    private static Object ruleIndexOf(Map<String, Object> source) {
+        return source != null && source.get("detector") instanceof Map<?, ?> detector
+                ? detector.get(DETECTOR_RULE_INDEX_FIELD)
+                : null;
+    }
+
+    /**
+     * Deletes the query index a detector moved away from. A dedicated one is deleted at once; a
+     * shared one only when no other detector uses it any more, which happens once the last detector
+     * of the log type has moved. Best effort: a query index that is kept costs disk only.
+     *
+     * @param ruleIndex the query index alias the detector used.
+     * @param detectorId the detector that moved.
+     */
+    void deleteReplacedQueryIndex(String ruleIndex, String detectorId) {
+        if (TransportIndexDetectorAction.isDedicatedQueryIndex(ruleIndex)) {
+            this.deleteQueryIndexFamily(ruleIndex);
+            return;
+        }
+        // The query index of a detector is not mapped in the detectors index, so the detectors are read
+        // and compared here, all in one search, as RuleQueryUpgrade reads them.
+        SearchRequest request =
+                new SearchRequest(Detector.DETECTORS_INDEX)
+                        .indicesOptions(IndicesOptions.lenientExpandOpenHidden())
+                        .source(
+                                new SearchSourceBuilder()
+                                        .size(MAX_DETECTORS_READ)
+                                        .fetchSource(new String[] {"detector." + DETECTOR_RULE_INDEX_FIELD}, null)
+                                        .query(
+                                                QueryBuilders.boolQuery()
+                                                        .mustNot(QueryBuilders.idsQuery().addIds(detectorId))));
+        this.client.search(
+                request,
+                ActionListener.wrap(
+                        response -> {
+                            long users =
+                                    Arrays.stream(response.getHits().getHits())
+                                            .filter(
+                                                    hit ->
+                                                            ruleIndex.equals(
+                                                                    TransportIndexDetectorAction.ruleIndexOf(hit.getSourceAsMap())))
+                                            .count();
+                            if (users == 0) {
+                                this.deleteQueryIndexFamily(ruleIndex);
+                            } else {
+                                log.debug("Query index [{}] is kept: {} other detectors use it", ruleIndex, users);
+                            }
+                        },
+                        e ->
+                                log.warn(
+                                        "Could not tell whether other detectors use the query index [{}], kept: {}",
+                                        ruleIndex,
+                                        e.getMessage())));
+    }
+
+    /**
+     * Deletes every generation of a detector query index and of its chained-findings index, once no
+     * monitor uses them. Best effort: a failure is logged and the indices are left behind, which
+     * costs disk only.
+     *
+     * @param ruleIndex the query index alias the detector used.
+     */
+    void deleteQueryIndexFamily(String ruleIndex) {
+        Pattern family =
+                Pattern.compile("^" + Pattern.quote(ruleIndex) + "(_chained_findings)?-\\d{6}$");
+        String[] indices =
+                this.clusterService.state().metadata().indices().keySet().stream()
+                        .filter(name -> family.matcher(name).matches())
+                        .toArray(String[]::new);
+        if (indices.length == 0) {
+            return;
+        }
+        this.client
+                .admin()
+                .indices()
+                .delete(
+                        new DeleteIndexRequest(indices).indicesOptions(IndicesOptions.lenientExpandHidden()),
+                        ActionListener.wrap(
+                                response ->
+                                        log.info("Deleted the replaced query indices {}", Arrays.toString(indices)),
+                                e ->
+                                        log.warn(
+                                                "Could not delete the replaced query indices {}: {}",
+                                                Arrays.toString(indices),
+                                                e.getMessage())));
+    }
+
     class AsyncIndexDetectorsAction {
         private final IndexDetectorRequest request;
 
@@ -1947,6 +2117,12 @@ public class TransportIndexDetectorAction
          * request is not an update of an existing detector. Used to log state transitions.
          */
         private Boolean previousEnabled;
+
+        /**
+         * The query index this update moves the detector away from, deleted once the detector is
+         * stored, or {@code null} when the detector keeps its query index.
+         */
+        private String replacedRuleIndex;
 
         AsyncIndexDetectorsAction(
                 User user,
@@ -2121,20 +2297,16 @@ public class TransportIndexDetectorAction
                     .getDetector()
                     .setFindingsIndexPattern(DetectorMonitorConfig.getFindingsIndexPattern(ruleTopic));
 
-            if (TransportIndexDetectorAction.this.enableDetectorWithDedicatedQueryIndices) {
-                // disabling the setting after enabling it will mean delete & re-create the detector
-                this.request
-                        .getDetector()
-                        .setRuleIndex(DetectorMonitorConfig.getRuleIndexOptimized(ruleTopic));
-            } else {
-                this.request.getDetector().setRuleIndex(DetectorMonitorConfig.getRuleIndex(ruleTopic));
-            }
+            this.request
+                    .getDetector()
+                    .setRuleIndex(TransportIndexDetectorAction.this.newRuleIndex(ruleTopic));
 
             User originalContextUser = this.user;
             log.debug("user from original context is {}", originalContextUser);
             this.request.getDetector().setUser(originalContextUser);
 
-            if (!detector.getInputs().isEmpty()) {
+            String inputsError = TransportIndexDetectorAction.validateDetectorInputs(detector);
+            if (inputsError == null) {
                 try {
                     String spaceError = TransportIndexDetectorAction.validateSingleRuleSpace(detector);
                     if (spaceError != null) {
@@ -2147,37 +2319,44 @@ public class TransportIndexDetectorAction
                                 @Override
                                 public void onResponse(AcknowledgedResponse acknowledgedResponse) {
                                     log.debug("init rule index template ack");
-                                    AsyncIndexDetectorsAction.this.initRuleIndexAndImportRules(
-                                            AsyncIndexDetectorsAction.this.request,
-                                            new ActionListener<>() {
-                                                @Override
-                                                public void onResponse(List<IndexMonitorResponse> monitorResponses) {
-                                                    log.debug("monitors indexed");
-                                                    AsyncIndexDetectorsAction.this
-                                                            .request
-                                                            .getDetector()
-                                                            .setMonitorIds(
-                                                                    AsyncIndexDetectorsAction.this.getMonitorIds(monitorResponses));
-                                                    AsyncIndexDetectorsAction.this
-                                                            .request
-                                                            .getDetector()
-                                                            .setRuleIdMonitorIdMap(
-                                                                    AsyncIndexDetectorsAction.this.mapMonitorIds(monitorResponses));
-                                                    try {
-                                                        AsyncIndexDetectorsAction.this.indexDetector();
-                                                    } catch (Exception e) {
+                                    // The acknowledgement can come from the cluster state applier, which only logs
+                                    // what a listener throws. Fail the request instead of leaving it unanswered.
+                                    try {
+                                        AsyncIndexDetectorsAction.this.initRuleIndexAndImportRules(
+                                                AsyncIndexDetectorsAction.this.request,
+                                                new ActionListener<>() {
+                                                    @Override
+                                                    public void onResponse(List<IndexMonitorResponse> monitorResponses) {
+                                                        log.debug("monitors indexed");
+                                                        AsyncIndexDetectorsAction.this
+                                                                .request
+                                                                .getDetector()
+                                                                .setMonitorIds(
+                                                                        AsyncIndexDetectorsAction.this.getMonitorIds(monitorResponses));
+                                                        AsyncIndexDetectorsAction.this
+                                                                .request
+                                                                .getDetector()
+                                                                .setRuleIdMonitorIdMap(
+                                                                        AsyncIndexDetectorsAction.this.mapMonitorIds(monitorResponses));
+                                                        try {
+                                                            AsyncIndexDetectorsAction.this.indexDetector();
+                                                        } catch (Exception e) {
+                                                            TransportIndexDetectorAction.this.logger.debug(
+                                                                    "create detector failed", e);
+                                                            AsyncIndexDetectorsAction.this.onFailures(e);
+                                                        }
+                                                    }
+
+                                                    @Override
+                                                    public void onFailure(Exception e) {
                                                         TransportIndexDetectorAction.this.logger.debug(
-                                                                "create detector failed", e);
+                                                                "import rules failed", e);
                                                         AsyncIndexDetectorsAction.this.onFailures(e);
                                                     }
-                                                }
-
-                                                @Override
-                                                public void onFailure(Exception e) {
-                                                    TransportIndexDetectorAction.this.logger.debug("import rules failed", e);
-                                                    AsyncIndexDetectorsAction.this.onFailures(e);
-                                                }
-                                            });
+                                                });
+                                    } catch (Exception e) {
+                                        AsyncIndexDetectorsAction.this.onFailures(e);
+                                    }
                                 }
 
                                 @Override
@@ -2190,6 +2369,10 @@ public class TransportIndexDetectorAction
                     TransportIndexDetectorAction.this.logger.debug("init rules index failed", e);
                     this.onFailures(e);
                 }
+            } else {
+                // doExecute refuses such a detector before it gets here. Answer anyway, so a path
+                // that skips that check does not leave the request without a response.
+                this.onFailures(new OpenSearchStatusException(inputsError, RestStatus.BAD_REQUEST));
             }
         }
 
@@ -2275,21 +2458,35 @@ public class TransportIndexDetectorAction
             this.request
                     .getDetector()
                     .setFindingsIndexPattern(DetectorMonitorConfig.getFindingsIndexPattern(ruleTopic));
-            if (currentDetector.getRuleIndex().contains("optimized")) {
-                this.request.getDetector().setRuleIndex(currentDetector.getRuleIndex());
+            String currentRuleIndex = currentDetector.getRuleIndex();
+            if (DetectorMonitorConfig.predatesCaseInsensitiveMatching(
+                    TransportIndexDetectorAction.this.clusterService.state().metadata(), currentRuleIndex)) {
+                // Its analysis keeps the case and cannot change, and the mapping of a current monitor
+                // names analysis it does not have. The detector moves to a new query index of its own,
+                // created from the current template, whatever the setting: a shared query index serves
+                // the other detectors of the log type too, so it cannot be replaced for this one alone.
+                // The old one goes once no detector uses it.
+                this.replacedRuleIndex = currentRuleIndex;
+                this.request
+                        .getDetector()
+                        .setRuleIndex(DetectorMonitorConfig.getRuleIndexOptimized(ruleTopic));
+                log.info(
+                        "Detector [{}] moves from query index [{}] to [{}]: rules now match whatever their case",
+                        currentDetector.getId(),
+                        this.replacedRuleIndex,
+                        this.request.getDetector().getRuleIndex());
+            } else if (TransportIndexDetectorAction.hasDedicatedQueryIndex(currentDetector)) {
+                this.request.getDetector().setRuleIndex(currentRuleIndex);
             } else {
-                if (TransportIndexDetectorAction.this.enableDetectorWithDedicatedQueryIndices) {
-                    // disabling the setting after enabling it will mean delete & re-create the detector
-                    this.request
-                            .getDetector()
-                            .setRuleIndex(DetectorMonitorConfig.getRuleIndexOptimized(ruleTopic));
-                } else {
-                    this.request.getDetector().setRuleIndex(DetectorMonitorConfig.getRuleIndex(ruleTopic));
-                }
+                // disabling the setting after enabling it will mean delete & re-create the detector
+                this.request
+                        .getDetector()
+                        .setRuleIndex(TransportIndexDetectorAction.this.newRuleIndex(ruleTopic));
             }
             this.request.getDetector().setUser(user);
 
-            if (!detector.getInputs().isEmpty()) {
+            String inputsError = TransportIndexDetectorAction.validateDetectorInputs(detector);
+            if (inputsError == null) {
                 try {
                     String spaceError = TransportIndexDetectorAction.validateSingleRuleSpace(detector);
                     if (spaceError != null) {
@@ -2300,33 +2497,39 @@ public class TransportIndexDetectorAction
                             new ActionListener<>() {
                                 @Override
                                 public void onResponse(AcknowledgedResponse acknowledgedResponse) {
-                                    AsyncIndexDetectorsAction.this.initRuleIndexAndImportRules(
-                                            AsyncIndexDetectorsAction.this.request,
-                                            new ActionListener<>() {
-                                                @Override
-                                                public void onResponse(List<IndexMonitorResponse> monitorResponses) {
-                                                    AsyncIndexDetectorsAction.this
-                                                            .request
-                                                            .getDetector()
-                                                            .setMonitorIds(
-                                                                    AsyncIndexDetectorsAction.this.getMonitorIds(monitorResponses));
-                                                    AsyncIndexDetectorsAction.this
-                                                            .request
-                                                            .getDetector()
-                                                            .setRuleIdMonitorIdMap(
-                                                                    AsyncIndexDetectorsAction.this.mapMonitorIds(monitorResponses));
-                                                    try {
-                                                        AsyncIndexDetectorsAction.this.indexDetector();
-                                                    } catch (Exception e) {
+                                    // The acknowledgement can come from the cluster state applier, which only logs
+                                    // what a listener throws. Fail the request instead of leaving it unanswered.
+                                    try {
+                                        AsyncIndexDetectorsAction.this.initRuleIndexAndImportRules(
+                                                AsyncIndexDetectorsAction.this.request,
+                                                new ActionListener<>() {
+                                                    @Override
+                                                    public void onResponse(List<IndexMonitorResponse> monitorResponses) {
+                                                        AsyncIndexDetectorsAction.this
+                                                                .request
+                                                                .getDetector()
+                                                                .setMonitorIds(
+                                                                        AsyncIndexDetectorsAction.this.getMonitorIds(monitorResponses));
+                                                        AsyncIndexDetectorsAction.this
+                                                                .request
+                                                                .getDetector()
+                                                                .setRuleIdMonitorIdMap(
+                                                                        AsyncIndexDetectorsAction.this.mapMonitorIds(monitorResponses));
+                                                        try {
+                                                            AsyncIndexDetectorsAction.this.indexDetector();
+                                                        } catch (Exception e) {
+                                                            AsyncIndexDetectorsAction.this.onFailures(e);
+                                                        }
+                                                    }
+
+                                                    @Override
+                                                    public void onFailure(Exception e) {
                                                         AsyncIndexDetectorsAction.this.onFailures(e);
                                                     }
-                                                }
-
-                                                @Override
-                                                public void onFailure(Exception e) {
-                                                    AsyncIndexDetectorsAction.this.onFailures(e);
-                                                }
-                                            });
+                                                });
+                                    } catch (Exception e) {
+                                        AsyncIndexDetectorsAction.this.onFailures(e);
+                                    }
                                 }
 
                                 @Override
@@ -2337,6 +2540,10 @@ public class TransportIndexDetectorAction
                 } catch (Exception e) {
                     this.onFailures(e);
                 }
+            } else {
+                // doExecute refuses such a detector before it gets here. Answer anyway, so a path
+                // that skips that check does not leave the request without a response.
+                this.onFailures(new OpenSearchStatusException(inputsError, RestStatus.BAD_REQUEST));
             }
         }
 
@@ -2775,6 +2982,10 @@ public class TransportIndexDetectorAction
                             Detector responseDetector = AsyncIndexDetectorsAction.this.request.getDetector();
                             responseDetector.setId(response.getId());
                             AsyncIndexDetectorsAction.this.logEnabledStateChange(responseDetector);
+                            if (AsyncIndexDetectorsAction.this.replacedRuleIndex != null) {
+                                TransportIndexDetectorAction.this.deleteReplacedQueryIndex(
+                                        AsyncIndexDetectorsAction.this.replacedRuleIndex, response.getId());
+                            }
                             AsyncIndexDetectorsAction.this.onOperation(response, responseDetector);
                         }
 
