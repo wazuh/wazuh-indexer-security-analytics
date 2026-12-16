@@ -32,6 +32,7 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.ActiveShardCount;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.action.support.replication.ClusterStateCreationUtils;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
@@ -110,6 +111,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
@@ -147,8 +149,38 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
     }
 
     private TransportIndexDetectorAction createAction(
+            RuleTopicIndices ruleTopicIndices, RuleIndices ruleIndices, Client client) {
+        return this.createAction(
+                mock(DetectorIndices.class),
+                mock(LogTypeService.class),
+                ruleTopicIndices,
+                ruleIndices,
+                client,
+                ClusterState.EMPTY_STATE,
+                Settings.EMPTY);
+    }
+
+    private TransportIndexDetectorAction createAction(
             DetectorIndices detectorIndices,
             LogTypeService logTypeService,
+            Client client,
+            ClusterState clusterState,
+            Settings nodeSettings) {
+        return this.createAction(
+                detectorIndices,
+                logTypeService,
+                mock(RuleTopicIndices.class),
+                mock(RuleIndices.class),
+                client,
+                clusterState,
+                nodeSettings);
+    }
+
+    private TransportIndexDetectorAction createAction(
+            DetectorIndices detectorIndices,
+            LogTypeService logTypeService,
+            RuleTopicIndices ruleTopicIndices,
+            RuleIndices ruleIndices,
             Client client,
             ClusterState clusterState,
             Settings nodeSettings) {
@@ -182,8 +214,8 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
                 new ActionFilters(Collections.emptySet()),
                 mock(NamedXContentRegistry.class),
                 detectorIndices,
-                mock(RuleTopicIndices.class),
-                mock(RuleIndices.class),
+                ruleTopicIndices,
+                ruleIndices,
                 mock(MapperService.class),
                 clusterService,
                 nodeSettings,
@@ -1050,5 +1082,182 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
     private static void assertTimedOut(Exception failure) {
         assertTrue(failure instanceof OpenSearchStatusException);
         assertEquals(RestStatus.REQUEST_TIMEOUT, ((OpenSearchStatusException) failure).status());
+    }
+
+    private static DetectorInput inputWithIndices(String... indices) {
+        return new DetectorInput(
+                "test", List.of(indices), Collections.emptyList(), Collections.emptyList());
+    }
+
+    /**
+     * A detector with exactly these inputs: the test helpers replace an empty list with one input.
+     */
+    private static Detector detectorWithInputs(List<DetectorInput> inputs) {
+        Detector detector = randomDetectorWithInputs(List.of());
+        detector.setInputs(inputs);
+        return detector;
+    }
+
+    /** The inputs a detector cannot be created or updated with, each with the error it gets. */
+    private static List<Pair<List<DetectorInput>, String>> unusableInputs() {
+        return List.of(
+                Pair.of(Collections.emptyList(), TransportIndexDetectorAction.NO_INPUTS_ERROR),
+                Pair.of(null, TransportIndexDetectorAction.NO_INPUTS_ERROR),
+                Pair.of(
+                        List.of(TransportIndexDetectorActionTests.inputWithIndices()),
+                        TransportIndexDetectorAction.NO_INPUT_INDICES_ERROR),
+                Pair.of(
+                        List.of(
+                                new DetectorInput("test", null, Collections.emptyList(), Collections.emptyList())),
+                        TransportIndexDetectorAction.NO_INPUT_INDICES_ERROR),
+                Pair.of(
+                        List.of(
+                                TransportIndexDetectorActionTests.inputWithIndices("wazuh-events-v5-test"),
+                                TransportIndexDetectorActionTests.inputWithIndices()),
+                        TransportIndexDetectorAction.NO_INPUT_INDICES_ERROR));
+    }
+
+    private static void assertBadRequest(String context, String expectedMessage, Exception failure) {
+        Assert.assertTrue(context + ": " + failure, failure instanceof OpenSearchStatusException);
+        Assert.assertEquals(
+                context, RestStatus.BAD_REQUEST, ((OpenSearchStatusException) failure).status());
+        Assert.assertEquals(context, expectedMessage, failure.getMessage());
+    }
+
+    public void testValidateDetectorInputs_missingInputsOrIndices_returnsError() {
+        for (Pair<List<DetectorInput>, String> unusable :
+                TransportIndexDetectorActionTests.unusableInputs()) {
+            Assert.assertEquals(
+                    String.valueOf(unusable.getLeft()),
+                    unusable.getRight(),
+                    TransportIndexDetectorAction.validateDetectorInputs(
+                            TransportIndexDetectorActionTests.detectorWithInputs(unusable.getLeft())));
+        }
+    }
+
+    public void testValidateDetectorInputs_everyInputWithIndices_returnsNull() {
+        Detector detector =
+                TransportIndexDetectorActionTests.detectorWithInputs(
+                        List.of(
+                                TransportIndexDetectorActionTests.inputWithIndices("wazuh-events-v5-a"),
+                                TransportIndexDetectorActionTests.inputWithIndices(
+                                        "wazuh-events-v5-b", "wazuh-events-v5-c")));
+
+        Assert.assertNull(TransportIndexDetectorAction.validateDetectorInputs(detector));
+    }
+
+    /**
+     * A detector without an input, or with an input that names no index, cannot be created or
+     * updated. Such a request is refused before anything else runs: on a create, before the
+     * max-detectors lock is taken, so it cannot hold the lock, and on an update, before the stored
+     * detector is read.
+     */
+    public void testDoExecute_missingInputsOrIndices_isBadRequestBeforeAnyCall() {
+        for (RestRequest.Method method : List.of(RestRequest.Method.POST, RestRequest.Method.PUT)) {
+            for (Pair<List<DetectorInput>, String> unusable :
+                    TransportIndexDetectorActionTests.unusableInputs()) {
+                Client client = mock(Client.class);
+                CapturingListener listener = new CapturingListener();
+                IndexDetectorRequest request =
+                        new IndexDetectorRequest(
+                                method == RestRequest.Method.PUT ? "detector-under-test" : "",
+                                WriteRequest.RefreshPolicy.IMMEDIATE,
+                                method,
+                                TransportIndexDetectorActionTests.detectorWithInputs(unusable.getLeft()));
+
+                this.createAction(client).doExecute(mock(Task.class), request, listener);
+
+                TransportIndexDetectorActionTests.assertBadRequest(
+                        method + " " + unusable.getLeft(), unusable.getRight(), listener.failure);
+                verifyNoInteractions(client);
+            }
+        }
+    }
+
+    /**
+     * The create and update steps answer a detector without usable inputs as well, instead of
+     * stopping without a response, for a request that reaches them without going through doExecute's
+     * check.
+     */
+    public void testCreateAndUpdateDetector_missingInputsOrIndices_isBadRequest() {
+        for (boolean update : List.of(false, true)) {
+            for (Pair<List<DetectorInput>, String> unusable :
+                    TransportIndexDetectorActionTests.unusableInputs()) {
+                RuleTopicIndices ruleTopicIndices = mock(RuleTopicIndices.class);
+                TransportIndexDetectorAction action =
+                        this.createAction(ruleTopicIndices, mock(RuleIndices.class), mock(Client.class));
+                IndexDetectorRequest request =
+                        new IndexDetectorRequest(
+                                "detector-under-test",
+                                WriteRequest.RefreshPolicy.IMMEDIATE,
+                                update ? RestRequest.Method.PUT : RestRequest.Method.POST,
+                                TransportIndexDetectorActionTests.detectorWithInputs(unusable.getLeft()));
+                CapturingListener listener = new CapturingListener();
+                TransportIndexDetectorAction.AsyncIndexDetectorsAction asyncAction =
+                        action.new AsyncIndexDetectorsAction(null, mock(Task.class), request, listener);
+
+                if (update) {
+                    asyncAction.onGetResponse(
+                            TransportIndexDetectorActionTests.updateRequest().getDetector(), null);
+                } else {
+                    asyncAction.createDetector();
+                }
+
+                TransportIndexDetectorActionTests.assertBadRequest(
+                        (update ? "update " : "create ") + unusable.getLeft(),
+                        unusable.getRight(),
+                        listener.failure);
+                verifyNoInteractions(ruleTopicIndices);
+            }
+        }
+    }
+
+    /**
+     * The acknowledgement of the detector query index template can be delivered from the cluster
+     * state applier, which only logs what its listener throws. An exception raised while importing
+     * the rules from there must fail the request instead, or the request never answers and, on a
+     * create, keeps the max-detectors lock.
+     */
+    @SuppressWarnings("unchecked")
+    public void testCreateAndUpdateDetector_exceptionAfterTemplateAck_failsTheRequest()
+            throws Exception {
+        for (boolean update : List.of(false, true)) {
+            RuleTopicIndices ruleTopicIndices = mock(RuleTopicIndices.class);
+            RuleIndices ruleIndices = mock(RuleIndices.class);
+            Client client = mock(Client.class);
+            // The unit tests run with default_rules.enabled, which loads the pre-packaged rules index
+            // first; otherwise the rules are searched right away. Make both fail.
+            doThrow(new IllegalStateException("rule import rejected"))
+                    .when(ruleIndices)
+                    .initPrepackagedRulesIndex(any(), any(), any());
+            doThrow(new IllegalStateException("rule import rejected"))
+                    .when(client)
+                    .search(any(SearchRequest.class), any(ActionListener.class));
+            TransportIndexDetectorAction action =
+                    this.createAction(ruleTopicIndices, ruleIndices, client);
+            IndexDetectorRequest request =
+                    update
+                            ? TransportIndexDetectorActionTests.updateRequest()
+                            : TransportIndexDetectorActionTests.requestWithIndices("wazuh-events-v5-test");
+            CapturingListener listener = new CapturingListener();
+            TransportIndexDetectorAction.AsyncIndexDetectorsAction asyncAction =
+                    action.new AsyncIndexDetectorsAction(null, mock(Task.class), request, listener);
+
+            if (update) {
+                asyncAction.onGetResponse(
+                        TransportIndexDetectorActionTests.updateRequest().getDetector(), null);
+            } else {
+                asyncAction.createDetector();
+            }
+            ArgumentCaptor<ActionListener<AcknowledgedResponse>> templateListener =
+                    ArgumentCaptor.forClass(ActionListener.class);
+            verify(ruleTopicIndices).initRuleTopicIndexTemplate(templateListener.capture());
+            templateListener.getValue().onResponse(new AcknowledgedResponse(true));
+
+            Assert.assertNotNull(update ? "update" : "create", listener.failure);
+            Assert.assertTrue(
+                    listener.failure.getMessage(),
+                    listener.failure.getMessage().contains("rule import rejected"));
+        }
     }
 }

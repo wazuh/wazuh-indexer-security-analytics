@@ -191,6 +191,10 @@ public class AggregationParser extends Parser {
             return getRuleContext(Comp_operatorContext.class, 0);
         }
 
+        public TerminalNode EOF() {
+            return getToken(AggregationParser.EOF, 0);
+        }
+
         public ComparisonExpressionWithOperatorContext(Comparison_exprContext ctx) {
             copyFrom(ctx);
         }
@@ -229,6 +233,8 @@ public class AggregationParser extends Parser {
                 comp_operator();
                 setState(16);
                 comparison_operand();
+                setState(17);
+                match(EOF);
             }
         } catch (RecognitionException re) {
             _localctx.exception = re;
@@ -281,7 +287,7 @@ public class AggregationParser extends Parser {
         try {
             enterOuterAlt(_localctx, 1);
             {
-                setState(18);
+                setState(19);
                 agg_expr();
             }
         } catch (RecognitionException re) {
@@ -352,7 +358,7 @@ public class AggregationParser extends Parser {
         try {
             enterOuterAlt(_localctx, 1);
             {
-                setState(20);
+                setState(21);
                 _la = _input.LA(1);
                 if (!((((_la) & ~0x3f) == 0 && ((1L << _la) & 62L) != 0))) {
                     _errHandler.recoverInline(this);
@@ -430,7 +436,7 @@ public class AggregationParser extends Parser {
         try {
             enterOuterAlt(_localctx, 1);
             {
-                setState(22);
+                setState(23);
                 _la = _input.LA(1);
                 if (!((((_la) & ~0x3f) == 0 && ((1L << _la) & 1984L) != 0))) {
                     _errHandler.recoverInline(this);
@@ -491,7 +497,7 @@ public class AggregationParser extends Parser {
         try {
             enterOuterAlt(_localctx, 1);
             {
-                setState(24);
+                setState(25);
                 match(IDENTIFIER);
             }
         } catch (RecognitionException re) {
@@ -607,7 +613,7 @@ public class AggregationParser extends Parser {
         enterRule(_localctx, 10, RULE_agg_expr);
         int _la;
         try {
-            setState(37);
+            setState(38);
             _errHandler.sync(this);
             switch (_input.LA(1)) {
                 case COUNT:
@@ -618,30 +624,30 @@ public class AggregationParser extends Parser {
                     _localctx = new AggExpressionParensContext(_localctx);
                     enterOuterAlt(_localctx, 1);
                     {
-                        setState(26);
-                        agg_operator();
                         setState(27);
-                        match(LPAREN);
+                        agg_operator();
                         setState(28);
-                        agg_expr();
+                        match(LPAREN);
                         setState(29);
+                        agg_expr();
+                        setState(30);
                         match(RPAREN);
-                        setState(31);
+                        setState(32);
                         _errHandler.sync(this);
                         _la = _input.LA(1);
                         if (_la == BY) {
                             {
-                                setState(30);
+                                setState(31);
                                 match(BY);
                             }
                         }
 
-                        setState(34);
+                        setState(35);
                         _errHandler.sync(this);
                         _la = _input.LA(1);
                         if (_la == IDENTIFIER) {
                             {
-                                setState(33);
+                                setState(34);
                                 groupby_expr();
                             }
                         }
@@ -652,7 +658,7 @@ public class AggregationParser extends Parser {
                     _localctx = new AggExpressionNumericEntityContext(_localctx);
                     enterOuterAlt(_localctx, 2);
                     {
-                        setState(36);
+                        setState(37);
                         numeric_entity();
                     }
                     break;
@@ -751,14 +757,14 @@ public class AggregationParser extends Parser {
         Numeric_entityContext _localctx = new Numeric_entityContext(_ctx, getState());
         enterRule(_localctx, 12, RULE_numeric_entity);
         try {
-            setState(41);
+            setState(42);
             _errHandler.sync(this);
             switch (_input.LA(1)) {
                 case DECIMAL:
                     _localctx = new NumericConstContext(_localctx);
                     enterOuterAlt(_localctx, 1);
                     {
-                        setState(39);
+                        setState(40);
                         match(DECIMAL);
                     }
                     break;
@@ -766,7 +772,7 @@ public class AggregationParser extends Parser {
                     _localctx = new NumericVariableContext(_localctx);
                     enterOuterAlt(_localctx, 2);
                     {
-                        setState(40);
+                        setState(41);
                         match(IDENTIFIER);
                     }
                     break;
@@ -784,33 +790,34 @@ public class AggregationParser extends Parser {
     }
 
     public static final String _serializedATN =
-            "\u0004\u0001\u0010,\u0002\u0000\u0007\u0000\u0002\u0001\u0007\u0001\u0002"
+            "\u0004\u0001\u0010-\u0002\u0000\u0007\u0000\u0002\u0001\u0007\u0001\u0002"
                     + "\u0002\u0007\u0002\u0002\u0003\u0007\u0003\u0002\u0004\u0007\u0004\u0002"
                     + "\u0005\u0007\u0005\u0002\u0006\u0007\u0006\u0001\u0000\u0001\u0000\u0001"
-                    + "\u0000\u0001\u0000\u0001\u0001\u0001\u0001\u0001\u0002\u0001\u0002\u0001"
-                    + "\u0003\u0001\u0003\u0001\u0004\u0001\u0004\u0001\u0005\u0001\u0005\u0001"
-                    + "\u0005\u0001\u0005\u0001\u0005\u0003\u0005 \b\u0005\u0001\u0005\u0003"
-                    + "\u0005#\b\u0005\u0001\u0005\u0003\u0005&\b\u0005\u0001\u0006\u0001\u0006"
-                    + "\u0003\u0006*\b\u0006\u0001\u0006\u0000\u0000\u0007\u0000\u0002\u0004"
-                    + "\u0006\b\n\f\u0000\u0002\u0001\u0000\u0001\u0005\u0001\u0000\u0006\n("
-                    + "\u0000\u000e\u0001\u0000\u0000\u0000\u0002\u0012\u0001\u0000\u0000\u0000"
-                    + "\u0004\u0014\u0001\u0000\u0000\u0000\u0006\u0016\u0001\u0000\u0000\u0000"
-                    + "\b\u0018\u0001\u0000\u0000\u0000\n%\u0001\u0000\u0000\u0000\f)\u0001\u0000"
-                    + "\u0000\u0000\u000e\u000f\u0003\u0002\u0001\u0000\u000f\u0010\u0003\u0004"
-                    + "\u0002\u0000\u0010\u0011\u0003\u0002\u0001\u0000\u0011\u0001\u0001\u0000"
-                    + "\u0000\u0000\u0012\u0013\u0003\n\u0005\u0000\u0013\u0003\u0001\u0000\u0000"
-                    + "\u0000\u0014\u0015\u0007\u0000\u0000\u0000\u0015\u0005\u0001\u0000\u0000"
-                    + "\u0000\u0016\u0017\u0007\u0001\u0000\u0000\u0017\u0007\u0001\u0000\u0000"
-                    + "\u0000\u0018\u0019\u0005\u000f\u0000\u0000\u0019\t\u0001\u0000\u0000\u0000"
-                    + "\u001a\u001b\u0003\u0006\u0003\u0000\u001b\u001c\u0005\f\u0000\u0000\u001c"
-                    + "\u001d\u0003\n\u0005\u0000\u001d\u001f\u0005\r\u0000\u0000\u001e \u0005"
-                    + "\u000b\u0000\u0000\u001f\u001e\u0001\u0000\u0000\u0000\u001f \u0001\u0000"
-                    + "\u0000\u0000 \"\u0001\u0000\u0000\u0000!#\u0003\b\u0004\u0000\"!\u0001"
-                    + "\u0000\u0000\u0000\"#\u0001\u0000\u0000\u0000#&\u0001\u0000\u0000\u0000"
-                    + "$&\u0003\f\u0006\u0000%\u001a\u0001\u0000\u0000\u0000%$\u0001\u0000\u0000"
-                    + "\u0000&\u000b\u0001\u0000\u0000\u0000\'*\u0005\u000e\u0000\u0000(*\u0005"
-                    + "\u000f\u0000\u0000)\'\u0001\u0000\u0000\u0000)(\u0001\u0000\u0000\u0000"
-                    + "*\r\u0001\u0000\u0000\u0000\u0004\u001f\"%)";
+                    + "\u0000\u0001\u0000\u0001\u0000\u0001\u0001\u0001\u0001\u0001\u0002\u0001"
+                    + "\u0002\u0001\u0003\u0001\u0003\u0001\u0004\u0001\u0004\u0001\u0005\u0001"
+                    + "\u0005\u0001\u0005\u0001\u0005\u0001\u0005\u0003\u0005!\b\u0005\u0001"
+                    + "\u0005\u0003\u0005$\b\u0005\u0001\u0005\u0003\u0005\'\b\u0005\u0001\u0006"
+                    + "\u0001\u0006\u0003\u0006+\b\u0006\u0001\u0006\u0000\u0000\u0007\u0000"
+                    + "\u0002\u0004\u0006\b\n\f\u0000\u0002\u0001\u0000\u0001\u0005\u0001\u0000"
+                    + "\u0006\n)\u0000\u000e\u0001\u0000\u0000\u0000\u0002\u0013\u0001\u0000"
+                    + "\u0000\u0000\u0004\u0015\u0001\u0000\u0000\u0000\u0006\u0017\u0001\u0000"
+                    + "\u0000\u0000\b\u0019\u0001\u0000\u0000\u0000\n&\u0001\u0000\u0000\u0000"
+                    + "\f*\u0001\u0000\u0000\u0000\u000e\u000f\u0003\u0002\u0001\u0000\u000f"
+                    + "\u0010\u0003\u0004\u0002\u0000\u0010\u0011\u0003\u0002\u0001\u0000\u0011"
+                    + "\u0012\u0005\u0000\u0000\u0001\u0012\u0001\u0001\u0000\u0000\u0000\u0013"
+                    + "\u0014\u0003\n\u0005\u0000\u0014\u0003\u0001\u0000\u0000\u0000\u0015\u0016"
+                    + "\u0007\u0000\u0000\u0000\u0016\u0005\u0001\u0000\u0000\u0000\u0017\u0018"
+                    + "\u0007\u0001\u0000\u0000\u0018\u0007\u0001\u0000\u0000\u0000\u0019\u001a"
+                    + "\u0005\u000f\u0000\u0000\u001a\t\u0001\u0000\u0000\u0000\u001b\u001c\u0003"
+                    + "\u0006\u0003\u0000\u001c\u001d\u0005\f\u0000\u0000\u001d\u001e\u0003\n"
+                    + "\u0005\u0000\u001e \u0005\r\u0000\u0000\u001f!\u0005\u000b\u0000\u0000"
+                    + " \u001f\u0001\u0000\u0000\u0000 !\u0001\u0000\u0000\u0000!#\u0001\u0000"
+                    + "\u0000\u0000\"$\u0003\b\u0004\u0000#\"\u0001\u0000\u0000\u0000#$\u0001"
+                    + "\u0000\u0000\u0000$\'\u0001\u0000\u0000\u0000%\'\u0003\f\u0006\u0000&"
+                    + "\u001b\u0001\u0000\u0000\u0000&%\u0001\u0000\u0000\u0000\'\u000b\u0001"
+                    + "\u0000\u0000\u0000(+\u0005\u000e\u0000\u0000)+\u0005\u000f\u0000\u0000"
+                    + "*(\u0001\u0000\u0000\u0000*)\u0001\u0000\u0000\u0000+\r\u0001\u0000\u0000"
+                    + "\u0000\u0004 #&*";
     public static final ATN _ATN = new ATNDeserializer().deserialize(_serializedATN.toCharArray());
 
     static {
