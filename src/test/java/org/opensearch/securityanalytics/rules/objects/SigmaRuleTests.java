@@ -34,13 +34,12 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.junit.Assert;
 
 import java.text.ParseException;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -365,8 +364,7 @@ public class SigmaRuleTests extends OpenSearchTestCase {
                         Collections.singletonList("selection"),
                         null);
 
-        SimpleDateFormat formatter = new SimpleDateFormat("yyyy/MM/dd", Locale.getDefault());
-        Date ruleDate = formatter.parse("2017/05/15");
+        Date ruleDate = Date.from(Instant.parse("2017-05-15T00:00:00Z"));
 
         return new SigmaRule(
                 "QuarksPwDump Clearing Access History",

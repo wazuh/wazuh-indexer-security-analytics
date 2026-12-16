@@ -18,6 +18,7 @@ package org.opensearch.securityanalytics.settings;
 
 import org.opensearch.common.settings.Settings;
 import org.opensearch.test.OpenSearchTestCase;
+import org.junit.Assert;
 
 /** Unit tests for the Wazuh resource limit settings of the Security Analytics plugin. */
 public class SecurityAnalyticsSettingsTests extends OpenSearchTestCase {
@@ -78,5 +79,10 @@ public class SecurityAnalyticsSettingsTests extends OpenSearchTestCase {
         expectThrows(
                 IllegalArgumentException.class,
                 () -> SecurityAnalyticsSettings.MAX_RULES_PER_DETECTOR.get(rulesPerDetector));
+    }
+
+    /** The events write block is off unless the node or the cluster turns it on. */
+    public void testEventsBackpressureIsOffByDefault() {
+        Assert.assertFalse(SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_ENABLED.get(Settings.EMPTY));
     }
 }

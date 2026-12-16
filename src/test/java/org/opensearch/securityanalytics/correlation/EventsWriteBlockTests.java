@@ -53,6 +53,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -84,6 +85,11 @@ public class EventsWriteBlockTests extends OpenSearchTestCase {
     private DiscoveryNode otherNode;
     private ClusterState previous;
     private EventsWriteBlock eventsWriteBlock;
+
+    /**
+     * Builds an {@link EventsWriteBlock} on this fixture's client, cluster service and thread pool.
+     */
+    private Function<Settings, EventsWriteBlock> newEventsWriteBlock;
 
     @Override
     @SuppressWarnings("unchecked")
@@ -143,9 +149,14 @@ public class EventsWriteBlockTests extends OpenSearchTestCase {
                             return mock(Scheduler.ScheduledCancellable.class);
                         });
 
+        Settings nodeSettings =
+                Settings.builder()
+                        .put(SecurityAnalyticsSettings.CORRELATION_MAX_PENDING_FINDINGS.getKey(), 10)
+                        .put(SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_ENABLED.getKey(), true)
+                        .build();
         this.clusterSettings =
                 new ClusterSettings(
-                        Settings.EMPTY,
+                        nodeSettings,
                         Set.of(
                                 SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_ENABLED,
                                 SecurityAnalyticsSettings.EVENTS_BACKPRESSURE_HIGH_WATERMARK_PERCENT,
@@ -153,15 +164,30 @@ public class EventsWriteBlockTests extends OpenSearchTestCase {
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getClusterSettings()).thenReturn(this.clusterSettings);
 
+        this.newEventsWriteBlock =
+                settings ->
+                        new EventsWriteBlock(
+                                settings,
+                                client,
+                                clusterService,
+                                threadPool,
+                                new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)));
+        this.eventsWriteBlock = this.newEventsWriteBlock.apply(nodeSettings);
+    }
+
+    /** Without a value for the switch, a full backlog neither holds the block nor applies it. */
+    public void testDefaultSettings_fullBacklogLeavesEventsWritable() {
         this.eventsWriteBlock =
-                new EventsWriteBlock(
+                this.newEventsWriteBlock.apply(
                         Settings.builder()
                                 .put(SecurityAnalyticsSettings.CORRELATION_MAX_PENDING_FINDINGS.getKey(), 10)
-                                .build(),
-                        client,
-                        clusterService,
-                        threadPool,
-                        new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)));
+                                .build());
+        this.publish(false, EventsWriteBlockTests.open(FIRST));
+
+        this.eventsWriteBlock.onBacklog(10, 10);
+
+        Assert.assertFalse(this.eventsWriteBlock.isHolding());
+        Assert.assertTrue(this.updates.isEmpty());
     }
 
     /** A node whose backlog fills blocks the events indices that have no block, with the marker. */

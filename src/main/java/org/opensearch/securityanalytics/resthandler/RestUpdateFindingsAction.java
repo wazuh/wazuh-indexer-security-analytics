@@ -130,16 +130,16 @@ public class RestUpdateFindingsAction extends BaseRestHandler {
 
                 @SuppressWarnings("unchecked")
                 Map<String, Object> entry = (Map<String, Object>) item;
-                String id = (String) entry.get(FIELD_ID);
-                String index = (String) entry.get(FIELD_INDEX);
+                Object idValue = entry.get(FIELD_ID);
+                Object indexValue = entry.get(FIELD_INDEX);
                 Object caseObj = entry.get(FIELD_CASE);
 
-                if (id == null || id.isBlank()) {
+                if (!(idValue instanceof String id) || id.isBlank()) {
                     this.sendError(
                             channel, RestStatus.BAD_REQUEST, "Element at index " + i + " is missing " + FIELD_ID);
                     return;
                 }
-                if (index == null || index.isBlank()) {
+                if (!(indexValue instanceof String index) || index.isBlank()) {
                     this.sendError(
                             channel,
                             RestStatus.BAD_REQUEST,

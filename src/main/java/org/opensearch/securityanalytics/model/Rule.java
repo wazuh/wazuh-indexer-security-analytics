@@ -205,7 +205,7 @@ public class Rule implements Writeable, ToXContentObject {
                 rule.getLevel().toString(),
                 rule.getFalsePositives().stream().map(Value::new).collect(Collectors.toList()),
                 rule.getStatus().toString(),
-                Instant.ofEpochMilli(rule.getDate().getTime()),
+                rule.getDate() != null ? Instant.ofEpochMilli(rule.getDate().getTime()) : null,
                 queries.stream()
                         .filter(query -> !(query instanceof AggregationQueries))
                         .map(query -> new Value(query.toString()))
@@ -250,7 +250,7 @@ public class Rule implements Writeable, ToXContentObject {
                 sin.readString(),
                 sin.readList(Value::readFrom),
                 sin.readString(),
-                sin.readInstant(),
+                sin.readOptionalInstant(),
                 sin.readList(Value::readFrom),
                 sin.readList(Value::readFrom),
                 sin.readString(),
@@ -278,7 +278,7 @@ public class Rule implements Writeable, ToXContentObject {
         out.writeCollection(this.falsePositives);
 
         out.writeString(this.status);
-        out.writeInstant(this.date);
+        out.writeOptionalInstant(this.date);
 
         out.writeCollection(this.queries);
         out.writeCollection(this.queryFieldNames);
