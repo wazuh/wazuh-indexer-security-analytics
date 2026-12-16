@@ -20,5 +20,6 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#434](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/434) | Fix the case management update answering 500 instead of 400 when a finding's `_id` or `_index` is not a string |
 
 ## Prior versions
