@@ -179,8 +179,8 @@ public class WazuhEnrichedFindingService implements Closeable {
      * full. Cleared when a resend comes back without a rejection, or by a periodic flush that finds
      * no write to resend. While it is set, no bulk of new writes is sent and {@link #processQueue}
      * starts no batch, so the findings that arrive wait in {@link #findingsQueue} instead of filling
-     * the retry queue with writes the node is rejecting. Below that level the retry queue absorbs the
-     * rejected writes and nothing waits.
+     * the retry queue with writes the node is rejecting. A rejection after which the queue is still
+     * under half full does not set it.
      */
     private volatile boolean writesPaused;
 
