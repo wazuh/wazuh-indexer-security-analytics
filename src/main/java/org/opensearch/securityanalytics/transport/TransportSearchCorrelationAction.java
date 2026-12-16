@@ -20,6 +20,7 @@ import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MatchQueryBuilder;
@@ -44,6 +45,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -123,6 +125,13 @@ public class TransportSearchCorrelationAction extends HandledTransportAction<Cor
             client.search(searchRequest, new ActionListener<>() {
                 @Override
                 public void onResponse(SearchResponse response) {
+                    if (response.getHits().getHits().length == 0) {
+                        AsyncSearchCorrelationAction.this.onFailures(new OpenSearchStatusException(
+                                String.format(Locale.ROOT, "Finding with id %s is not found for detector type %s",
+                                        findingId, detectorType),
+                                RestStatus.NOT_FOUND));
+                        return;
+                    }
                     SearchHit hit = response.getHits().getAt(0);
                     long findingTimestamp = hit.getFields().get("timestamp").<Long>getValue();
 
