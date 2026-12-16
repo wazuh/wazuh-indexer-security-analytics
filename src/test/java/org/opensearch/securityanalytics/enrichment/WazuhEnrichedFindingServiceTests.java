@@ -749,21 +749,30 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         assertEquals(List.of("a-1", "a-2"), ids(sentBulks.get(1)));
     }
 
-    /** A large retry backlog is resent in bulks no larger than the configured bulk size. */
+    /**
+     * A large retry backlog is resent in bulks no larger than the configured bulk size: one bulk
+     * first, and the rest once that one is accepted.
+     */
     public void testRetryBacklog_resentInBulkSizedChunks() throws Exception {
-        service.setBulkBatchSize(10);
+        this.service.setBulkBatchSize(10);
         String[] backlog = new String[25];
         for (int i = 0; i < backlog.length; i++) {
             backlog[i] = "a-" + i;
         }
-        sendQueued(backlog);
-        sentBulks.get(0).listener().onFailure(new OpenSearchRejectedExecutionException("rejected"));
+        this.sendQueued(backlog);
+        this.sentBulks
+                .get(0)
+                .listener()
+                .onFailure(new OpenSearchRejectedExecutionException("rejected"));
 
-        invokePrivate("periodicFlush");
-        assertEquals(4, sentBulks.size());
-        assertEquals(10, sentBulks.get(1).request().numberOfActions());
-        assertEquals(10, sentBulks.get(2).request().numberOfActions());
-        assertEquals(5, sentBulks.get(3).request().numberOfActions());
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals("Only the first resend goes out", 2, this.sentBulks.size());
+        Assert.assertEquals(10, this.sentBulks.get(1).request().numberOfActions());
+
+        this.respond(1);
+        Assert.assertEquals(4, this.sentBulks.size());
+        Assert.assertEquals(10, this.sentBulks.get(2).request().numberOfActions());
+        Assert.assertEquals(5, this.sentBulks.get(3).request().numberOfActions());
     }
 
     /**
@@ -893,6 +902,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
         this.inlineFailure = null;
         this.invokePrivate("periodicFlush");
+        this.respond(sentWhileRejecting);
+        this.invokePrivate("periodicFlush");
         this.answerReads();
         this.invokePrivate("periodicFlush");
 
@@ -906,8 +917,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
     }
 
     /**
-     * A flush stops resending the backlog once a resend is rejected with the retry queue half full:
-     * the writes it did not send stay queued and go out on the next flush.
+     * A flush whose first resend is rejected sends no other: the writes it did not send stay queued,
+     * and go out when the first resend of a later flush is accepted.
      */
     public void testRejectedResend_leavesTheRestOfTheBacklogForTheNextFlush() throws Exception {
         this.service.setBulkBatchSize(10);
@@ -926,13 +937,85 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
         this.inlineFailure = null;
         this.invokePrivate("periodicFlush");
-        Assert.assertEquals(5, this.sentBulks.size());
+        Assert.assertEquals("Only the first resend goes out", 3, this.sentBulks.size());
+        this.respond(2);
+        Assert.assertEquals("Accepted: the rest follows", 5, this.sentBulks.size());
         Set<String> resent = new HashSet<>();
         for (SentBulk bulk : this.sentBulks.subList(2, 5)) {
             resent.addAll(WazuhEnrichedFindingServiceTests.ids(bulk));
         }
         Assert.assertEquals(Set.of(backlog), resent);
         Assert.assertEquals(0L, this.service.getDroppedCount());
+    }
+
+    /**
+     * A resend rejected by the node that holds the shard comes back in the bulk response, after the
+     * flush that sent it. The flush sent that bulk alone, so the rest of the backlog spends no
+     * attempt: it waits, flush after flush, until a first resend is accepted.
+     */
+    public void testLateRejectedResend_holdsTheRestOfTheBacklog() throws Exception {
+        this.service.setBulkBatchSize(10);
+        String[] backlog = new String[25];
+        BulkItemResponse[] rejections = new BulkItemResponse[25];
+        for (int i = 0; i < backlog.length; i++) {
+            backlog[i] = "a-" + i;
+            rejections[i] = WazuhEnrichedFindingServiceTests.rejectedItem(i, backlog[i]);
+        }
+        this.sendQueued(backlog);
+        this.respond(0, rejections);
+
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals("Only the first resend goes out", 2, this.sentBulks.size());
+        Assert.assertEquals(10, this.sentBulks.get(1).request().numberOfActions());
+
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals(
+                "Nothing is resent while that bulk is not answered", 2, this.sentBulks.size());
+
+        BulkItemResponse[] again = new BulkItemResponse[10];
+        for (int i = 0; i < again.length; i++) {
+            again[i] = WazuhEnrichedFindingServiceTests.rejectedItem(i, backlog[i]);
+        }
+        this.respond(1, again);
+        Assert.assertEquals("Rejected: the rest stays queued", 2, this.sentBulks.size());
+        Assert.assertEquals(35L, this.service.getRetriedCount());
+
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals("The next flush asks again with one bulk", 3, this.sentBulks.size());
+        this.respond(2);
+        Assert.assertEquals("Accepted: the rest follows", 5, this.sentBulks.size());
+        Set<String> resent = new HashSet<>();
+        for (SentBulk bulk : this.sentBulks.subList(2, 5)) {
+            resent.addAll(WazuhEnrichedFindingServiceTests.ids(bulk));
+        }
+        Assert.assertEquals(Set.of(backlog), resent);
+        Assert.assertEquals(0L, this.service.getDroppedCount());
+    }
+
+    /**
+     * Only a rejection holds the rest of the backlog. A first resend that fails for another transient
+     * reason, here an unavailable shard, is followed by the others.
+     */
+    public void testResendFailedForAnotherReason_doesNotHoldTheRestOfTheBacklog() throws Exception {
+        this.service.setBulkBatchSize(10);
+        String[] backlog = new String[25];
+        BulkItemResponse[] failures = new BulkItemResponse[25];
+        for (int i = 0; i < backlog.length; i++) {
+            backlog[i] = "a-" + i;
+            failures[i] =
+                    WazuhEnrichedFindingServiceTests.failedItem(
+                            i, backlog[i], RestStatus.SERVICE_UNAVAILABLE);
+        }
+        this.sendQueued(backlog);
+        this.respond(0, failures);
+
+        this.invokePrivate("periodicFlush");
+        Assert.assertEquals("Only the first resend goes out", 2, this.sentBulks.size());
+        this.respond(
+                1, WazuhEnrichedFindingServiceTests.failedItem(0, "a-0", RestStatus.SERVICE_UNAVAILABLE));
+        Assert.assertEquals(4, this.sentBulks.size());
+        Assert.assertEquals(10, this.sentBulks.get(2).request().numberOfActions());
+        Assert.assertEquals(5, this.sentBulks.get(3).request().numberOfActions());
     }
 
     /** The ERROR of a bulk with dropped writes says which limit ran out, and how many for each. */

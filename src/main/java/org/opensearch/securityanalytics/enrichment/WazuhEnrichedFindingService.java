@@ -67,6 +67,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -182,6 +183,13 @@ public class WazuhEnrichedFindingService implements Closeable {
      */
     private volatile boolean writesPaused;
 
+    /**
+     * Set while a round of resends runs: from the moment a periodic flush takes the first bulk off
+     * {@link #retryQueue} until that bulk is rejected or the rest of the queue has been sent. A flush
+     * that finds it set resends nothing, so a write is never resent by two rounds at once.
+     */
+    private final AtomicBoolean resending = new AtomicBoolean(false);
+
     /** Number of findings put back on {@link #readRetryQueue}, once per attempt. */
     private final AtomicLong retriedReadCount = new AtomicLong(0);
 
@@ -224,9 +232,9 @@ public class WazuhEnrichedFindingService implements Closeable {
     private final AtomicInteger pendingCount = new AtomicInteger(0);
 
     /**
-     * Writes that failed for a transient reason, waiting to be resent. Drained only by the periodic
-     * flush, so the flush interval is the backoff between attempts and a node shedding load is not
-     * hit again by the next size-triggered bulk.
+     * Writes that failed for a transient reason, waiting to be resent. Drained only by the rounds of
+     * resends a periodic flush starts, so the flush interval is the backoff between attempts and a
+     * node shedding load is not hit again by the next size-triggered bulk.
      */
     private final ConcurrentLinkedQueue<PendingWrite> retryQueue = new ConcurrentLinkedQueue<>();
 
@@ -1152,19 +1160,20 @@ public class WazuhEnrichedFindingService implements Closeable {
     }
 
     /**
-     * Called by the periodic schedule to lift a pause of the writes, resend the writes waiting for a
-     * retry, flush leftover index requests, queue again the findings waiting to read their events,
-     * lift a pause of the reads, and process queued findings. Retries go first: a bulk can fail
-     * inline (a cluster block is rejected before the request leaves the node), and its writes would
-     * otherwise be resent in the same tick, without waiting a flush interval. The same holds for
-     * reads, which can fail inline when {@link #processQueue} sends them. The resends also probe a
-     * node that was rejecting writes: a resend rejected with the retry queue still at least half full
-     * sets {@link #writesPaused} back, so this flush sends no new write and starts no batch.
+     * Called by the periodic schedule to lift a pause of the writes, start a round of resends of the
+     * writes waiting for a retry, flush leftover index requests, queue again the findings waiting to
+     * read their events, lift a pause of the reads, and process queued findings. Retries go first: a
+     * bulk can fail inline (a cluster block is rejected before the request leaves the node), and its
+     * writes would otherwise be resent in the same tick, without waiting a flush interval. The same
+     * holds for reads, which can fail inline when {@link #processQueue} sends them. The first resend
+     * also probes a node that was rejecting writes: rejected inline with the retry queue still at
+     * least half full, it sets {@link #writesPaused} back, so this flush sends no new write and
+     * starts no batch.
      */
     private void periodicFlush() {
         this.reportRejections();
         this.writesPaused = false;
-        this.flushRetries();
+        this.resendRetries();
         this.drainAndFlush();
         this.requeueReads();
         this.readsPaused = false;
@@ -1224,33 +1233,103 @@ public class WazuhEnrichedFindingService implements Closeable {
     }
 
     /**
-     * Resends the writes waiting on {@link #retryQueue}, in bulks of at most {@link #bulkBatchSize}
-     * items so a large backlog does not turn into one oversized request. Only writes queued before
-     * this call are sent: a write that fails again lands back on the queue for the next flush. Stops
-     * once a resend sets {@link #writesPaused}: the writes not sent yet stay on the queue, in order
-     * and without spending an attempt.
+     * Starts a round of resends of the writes waiting on {@link #retryQueue}. One bulk of at most
+     * {@link #bulkBatchSize} writes goes first, as a probe: the node that rejected a write, the one
+     * that sends the bulk or the one that holds the shard, is asked again with that bulk only. The
+     * rest of the queue follows when the probe comes back without a rejection, see {@link
+     * #afterProbe}. Only writes queued before this call are sent in the round: a write that fails
+     * again lands back on the queue for the next flush. Does nothing while the previous round still
+     * runs.
      */
-    private void flushRetries() {
-        int remaining = this.retryQueueSize.get();
-        while (remaining > 0 && !this.writesPaused) {
-            List<PendingWrite> batch = new ArrayList<>();
-            PendingWrite write;
-            while (batch.size() < this.bulkBatchSize
-                    && batch.size() < remaining
-                    && (write = this.retryQueue.poll()) != null) {
-                this.retryQueueSize.decrementAndGet();
-                batch.add(write);
-            }
-            if (batch.isEmpty()) {
-                return;
-            }
-            remaining -= batch.size();
-            log.debug("Resending {} enriched findings after a transient failure", batch.size());
-            this.sendBulk(batch);
+    private void resendRetries() {
+        if (!this.resending.compareAndSet(false, true)) {
+            return;
+        }
+        int queued = this.retryQueueSize.get();
+        List<PendingWrite> probe = this.pollRetries(Math.min(queued, this.bulkBatchSize));
+        if (probe.isEmpty()) {
+            this.resending.set(false);
+            return;
+        }
+        int rest = queued - probe.size();
+        log.debug("Resending {} enriched findings after a transient failure", probe.size());
+        try {
+            this.sendBulk(probe, rejected -> this.afterProbe(rejected, rest));
+        } catch (RuntimeException e) {
+            this.resending.set(false);
+            throw e;
         }
     }
 
+    /**
+     * Ends or continues a round of resends once its probe is answered. A probe rejected by a node
+     * shedding load ends the round: its writes are back on the queue with one more attempt, and the
+     * writes not sent stay queued, in order and without spending an attempt, for the next flush to
+     * probe again. Any other answer sends the rest of the round from the {@code GENERIC} pool, as the
+     * flush does, and not from the thread that delivered the answer.
+     *
+     * @param rejected whether the probe was rejected
+     * @param rest number of writes of the round still on the queue
+     */
+    private void afterProbe(boolean rejected, int rest) {
+        if (rejected || rest == 0) {
+            this.resending.set(false);
+            return;
+        }
+        try {
+            this.threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> this.resendRest(rest));
+        } catch (Exception e) {
+            log.warn(
+                    "Failed to submit the resend of {} enriched findings, they wait for the next flush",
+                    rest,
+                    e);
+            this.resending.set(false);
+        }
+    }
+
+    /**
+     * Sends the rest of a round of resends, in bulks of at most {@link #bulkBatchSize} items so a
+     * large backlog does not turn into one oversized request, and then ends the round. Stops once a
+     * resend sets {@link #writesPaused}: the writes not sent yet stay on the queue, in order and
+     * without spending an attempt.
+     */
+    private void resendRest(int rest) {
+        try {
+            int remaining = rest;
+            while (remaining > 0 && !this.writesPaused) {
+                List<PendingWrite> batch = this.pollRetries(Math.min(remaining, this.bulkBatchSize));
+                if (batch.isEmpty()) {
+                    return;
+                }
+                remaining -= batch.size();
+                log.debug("Resending {} enriched findings after a transient failure", batch.size());
+                this.sendBulk(batch);
+            }
+        } finally {
+            this.resending.set(false);
+        }
+    }
+
+    /** Takes at most {@code max} writes off the head of {@link #retryQueue}. */
+    private List<PendingWrite> pollRetries(int max) {
+        List<PendingWrite> batch = new ArrayList<>();
+        PendingWrite write;
+        while (batch.size() < max && (write = this.retryQueue.poll()) != null) {
+            this.retryQueueSize.decrementAndGet();
+            batch.add(write);
+        }
+        return batch;
+    }
+
     private void sendBulk(List<PendingWrite> batch) {
+        this.sendBulk(batch, rejected -> {});
+    }
+
+    /**
+     * Sends a bulk and, once its outcome is handled, tells {@code afterwards} whether a node shedding
+     * load rejected it, as a whole or in any of its items.
+     */
+    private void sendBulk(List<PendingWrite> batch, Consumer<Boolean> afterwards) {
         if (batch.isEmpty()) {
             return;
         }
@@ -1263,8 +1342,8 @@ public class WazuhEnrichedFindingService implements Closeable {
             this.client.bulk(
                     bulk,
                     ActionListener.wrap(
-                            response -> this.handleBulkResponse(batch, response),
-                            e -> this.handleBulkFailure(batch, e)));
+                            response -> afterwards.accept(this.handleBulkResponse(batch, response)),
+                            e -> afterwards.accept(this.handleBulkFailure(batch, e))));
         }
     }
 
@@ -1277,11 +1356,12 @@ public class WazuhEnrichedFindingService implements Closeable {
      * writes if it leaves the retry queue at least half full.
      *
      * @param batch the writes the bulk was built from, in request order
+     * @return whether a node shedding load rejected any item
      */
-    private void handleBulkResponse(List<PendingWrite> batch, BulkResponse response) {
+    private boolean handleBulkResponse(List<PendingWrite> batch, BulkResponse response) {
         if (!response.hasFailures()) {
             log.debug("Bulk indexing of enriched findings completed successfully");
-            return;
+            return false;
         }
         int deduped = 0;
         boolean rejected = false;
@@ -1316,14 +1396,17 @@ public class WazuhEnrichedFindingService implements Closeable {
             log.error(
                     "Bulk indexing of enriched findings dropped {} findings: {}", failures.size(), failures);
         }
+        return rejected;
     }
 
     /**
      * Handles a bulk that failed as a whole, before any item was attempted: every write in it shares
      * the same cause, so they are all resent or all dropped. A rejection by a node shedding load
      * pauses the writes if it leaves the retry queue at least half full.
+     *
+     * @return whether a node shedding load rejected the bulk
      */
-    private void handleBulkFailure(List<PendingWrite> batch, Exception e) {
+    private boolean handleBulkFailure(List<PendingWrite> batch, Exception e) {
         Throwable cause = ExceptionsHelper.unwrapCause(e);
         if (WazuhEnrichedFindingService.isRetryable(ExceptionsHelper.status(cause), cause)) {
             int outOfAttempts = 0;
@@ -1336,13 +1419,14 @@ public class WazuhEnrichedFindingService implements Closeable {
                     queueFull++;
                 }
             }
-            if (WazuhEnrichedFindingService.isRejection(cause)) {
+            boolean rejected = WazuhEnrichedFindingService.isRejection(cause);
+            if (rejected) {
                 this.pauseWritesIfBacklogged();
             }
             int dropped = outOfAttempts + queueFull;
             if (dropped == 0) {
                 log.warn("Bulk indexing of enriched findings failed, will retry: {}", cause.toString());
-                return;
+                return rejected;
             }
             this.droppedCount.addAndGet(dropped);
             log.error(
@@ -1354,10 +1438,11 @@ public class WazuhEnrichedFindingService implements Closeable {
                     queueFull,
                     this.maxPendingRetries,
                     e);
-            return;
+            return rejected;
         }
         this.droppedCount.addAndGet(batch.size());
         log.error("Bulk indexing of enriched findings failed, dropped {} findings", batch.size(), e);
+        return false;
     }
 
     /**
