@@ -20,5 +20,6 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#433](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/433) | Fix the correlated findings lookup answering 500 instead of 404 for a finding that does not exist |
 
 ## Prior versions
