@@ -36,10 +36,10 @@ public class RestGetFindingsAction extends BaseRestHandler {
         String detectorType = request.param("detectorType", null);
         // Table params
         String sortString = request.param("sortString", "timestamp");
-        String sortOrder = request.param("sortOrder", "asc");
+        String sortOrder = TableParams.sortOrder(request, "asc");
         String missing = request.param("missing");
-        int size = request.paramAsInt("size", 20);
-        int startIndex = request.paramAsInt("startIndex", 0);
+        int size = TableParams.nonNegativeInt(request, "size", 20);
+        int startIndex = TableParams.nonNegativeInt(request, "startIndex", 0);
         String searchString = request.param("searchString", "");
         String severity = request.param("severity", null);
         String detectionType = request.param("detectionType", null);
