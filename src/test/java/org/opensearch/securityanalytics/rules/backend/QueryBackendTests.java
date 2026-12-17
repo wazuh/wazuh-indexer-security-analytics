@@ -1708,9 +1708,45 @@ public class QueryBackendTests extends OpenSearchTestCase {
     /** An escaped dollar is a character to match, not an anchor, so the trailing padding stays. */
     public void testConvertValueRegexEscapedDollarIsNotAnAnchor()
             throws IOException, SigmaError, CompositeSigmaErrors {
-        // The dollar stays a character to match, and the backslash before it is doubled the way this
-        // backend escapes every backslash in a pattern.
-        Assert.assertEquals("mappedA: /.*(cost\\\\$).*/", firstQuery("fieldA1|re: 'cost\\$'"));
+        Assert.assertEquals("mappedA: /.*(cost\\$).*/", firstQuery("fieldA1|re: 'cost\\$'"));
+    }
+
+    /**
+     * Lucene's query parser passes a regexp to {@code RegExp} as written, so an escape in the Sigma
+     * pattern has to arrive with one backslash: {@code \.} doubled to {@code \\.} would ask for a
+     * literal backslash and never match.
+     */
+    public void testConvertValueRegexKeepsEscapes()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        Assert.assertEquals(
+                "mappedA: /.*(a9\\.example\\.com).*/", firstQuery("fieldA1|re: 'a9\\.example\\.com'"));
+        Assert.assertEquals(
+                "mappedA: /.*(\\d+[.]example).*/", firstQuery("fieldA1|re: '\\d+[.]example'"));
+        Assert.assertEquals("mappedA: /.*(a\\(b\\)c).*/", firstQuery("fieldA1|re: 'a\\(b\\)c'"));
+    }
+
+    /** An escaped backslash stays one escaped backslash, which matches a single literal backslash. */
+    public void testConvertValueRegexEscapedBackslash()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        Assert.assertEquals(
+                "mappedA: /.*(C:\\\\Windows).*/", firstQuery("fieldA1|re: 'C:\\\\Windows'"));
+    }
+
+    /**
+     * An unescaped slash would end the regexp in {@code field: /pattern/} early, so it is escaped;
+     * one the rule already escaped is kept as it is, not escaped again.
+     */
+    public void testConvertValueRegexEscapesSlashOnce()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        Assert.assertEquals("mappedA: /.*(x[\\/-]enc).*/", firstQuery("fieldA1|re: 'x[/-]enc'"));
+        Assert.assertEquals("mappedA: /.*(x[\\/-]enc).*/", firstQuery("fieldA1|re: 'x[\\/-]enc'"));
+        Assert.assertEquals("mappedA: /.*(a(-|\\/)b).*/", firstQuery("fieldA1|re: 'a(-|/)b'"));
+    }
+
+    /** A quote the rule already escaped is not escaped a second time. */
+    public void testConvertValueRegexEscapesQuoteOnce()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        Assert.assertEquals("mappedA: /.*(a\\\"b).*/", firstQuery("fieldA1|re: 'a\\\"b'"));
     }
 
     /**
