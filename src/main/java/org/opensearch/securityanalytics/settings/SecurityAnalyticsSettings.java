@@ -404,7 +404,7 @@ public class SecurityAnalyticsSettings {
      * Maximum number of times {@code WazuhEnrichedFindingService} resends an enriched finding whose
      * write failed for a transient reason (rejection, unavailable shard, retryable cluster block),
      * and reads again a triggering event that was not found or whose read failed for such a reason.
-     * Retries are sent on the periodic flush, so a finding is given up on after roughly this many
+     * Retries are sent on the periodic flush, so a finding is given up on after at least this many
      * flush intervals. A value of 0 disables retries.
      */
     public static final Setting<Integer> ENRICHED_FINDINGS_MAX_RETRIES =
@@ -420,7 +420,9 @@ public class SecurityAnalyticsSettings {
      * Maximum number of enriched findings allowed to wait for a write retry in {@code
      * WazuhEnrichedFindingService}, and of findings allowed to wait to read their triggering events
      * again. Each bound applies on its own. Bounds heap growth during a long outage: past this size,
-     * failed writes and reads are dropped and counted instead of queued.
+     * failed writes and reads are dropped and counted instead of queued. A write rejected while the
+     * write retry queue is at least half full also pauses the writes and the reads until a write
+     * resent by a periodic flush is accepted.
      */
     public static final Setting<Integer> ENRICHED_FINDINGS_MAX_PENDING_RETRIES =
             Setting.intSetting(
