@@ -501,4 +501,20 @@ public class SigmaRuleTests extends OpenSearchTestCase {
         Assert.assertEquals(SigmaLevel.LOW, rule.getLevel());
         Assert.assertEquals(SigmaStatus.STABLE, rule.getStatus());
     }
+
+    public void testDetectionThatIsNotAnObjectIsReported() {
+        for (String detection : List.of("\"x\"", "7", "[]")) {
+            SigmaRuleTests.assertOnlyError(
+                    SigmaRuleTests.ruleWith("detection", detection),
+                    SigmaDetectionError.class,
+                    "Sigma rule detection must be an object");
+        }
+    }
+
+    public void testNullDetectionIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("detection", "null"),
+                SigmaDetectionError.class,
+                "Sigma rule must have a detection definitions");
+    }
 }

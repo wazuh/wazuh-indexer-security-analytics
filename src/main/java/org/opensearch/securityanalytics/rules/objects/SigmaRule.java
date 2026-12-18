@@ -276,9 +276,10 @@ public class SigmaRule {
         }
 
         SigmaDetections detections = null;
-        if (rule.containsKey("detection")) {
+        Object detectionObj = rule.get("detection");
+        if (detectionObj instanceof Map) {
             try {
-                detections = SigmaDetections.fromDict((Map<String, Object>) rule.get("detection"));
+                detections = SigmaDetections.fromDict((Map<String, Object>) detectionObj);
             } catch (SigmaConditionError ex) {
                 // Reported as it is: it names what is wrong with the condition, which a "must have
                 // a detection" error would hide.
@@ -290,6 +291,8 @@ public class SigmaRule {
                         new SigmaDetectionError(
                                 "Sigma rule must have a detection definitions: " + ex.getMessage()));
             }
+        } else if (detectionObj != null) {
+            errors.addError(new SigmaDetectionError("Sigma rule detection must be an object"));
         } else {
             errors.addError(new SigmaDetectionError("Sigma rule must have a detection definitions"));
         }
@@ -344,9 +347,9 @@ public class SigmaRule {
             }
         }
 
-        if (rule.containsKey("detection")) {
+        if (detectionObj instanceof Map) {
             try {
-                WCSFieldValidator.validateDetectionFields((Map<String, Object>) rule.get("detection"));
+                WCSFieldValidator.validateDetectionFields((Map<String, Object>) detectionObj);
             } catch (SigmaError ex) {
                 errors.addError(ex);
             }

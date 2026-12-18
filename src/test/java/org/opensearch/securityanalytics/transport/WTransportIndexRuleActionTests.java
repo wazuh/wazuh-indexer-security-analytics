@@ -196,4 +196,12 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
     public void testNullStatusAnswersBadRequest() {
         this.assertBadRequest("status", "null", "Sigma rule status cannot be null");
     }
+
+    public void testDetectionNotAnObjectAnswersBadRequest() {
+        this.assertBadRequest("detection", "\"x\"", "Sigma rule detection must be an object");
+    }
+
+    public void testNullDetectionAnswersBadRequest() {
+        this.assertBadRequest("detection", "null", "Sigma rule must have a detection definitions");
+    }
 }
