@@ -326,6 +326,8 @@ public class SigmaRule {
                         errors);
         List<String> falsePositives =
                 SigmaRule.readStringList("falsepositives", rule.get("falsepositives"), errors);
+        references = SigmaRule.withoutNullItems(references);
+        falsePositives = SigmaRule.withoutNullItems(falsePositives);
         List<String> fields = null;
         Object fieldsObj = rule.get("fields");
         if (fieldsObj instanceof List) {
@@ -414,7 +416,8 @@ public class SigmaRule {
     /**
      * Reads an optional field of the rule that holds a list of strings. A {@code null} value reads as
      * absent, and so does a value that is not a list of strings, which is also recorded in {@code
-     * errors}. {@code null} items are kept.
+     * errors}. {@code null} items are kept: {@link #withoutNullItems(List)} drops them from the lists
+     * that the rule document stores.
      *
      * @param field the name of the field, for the error message
      * @param value the raw value of the field
@@ -434,6 +437,24 @@ public class SigmaRule {
         }
         errors.addError(new SigmaError("Sigma rule " + field + " must be a list of strings"));
         return null;
+    }
+
+    /**
+     * Copies a list of the rule without its {@code null} items. The rule document stores each item of
+     * the references and the false positives as a value, and a {@code null} value cannot be read back
+     * from the stored document.
+     *
+     * @param list the list read from the rule, left unchanged
+     * @return a new list without {@code null} items, or {@code null} when {@code list} is {@code
+     *     null}
+     */
+    private static List<String> withoutNullItems(List<String> list) {
+        if (list == null) {
+            return null;
+        }
+        List<String> items = new ArrayList<>(list);
+        items.removeIf(item -> item == null);
+        return items;
     }
 
     /**

@@ -577,14 +577,49 @@ public class SigmaRuleTests extends OpenSearchTestCase {
         }
     }
 
-    public void testNullFalsePositiveAndNonStringFieldParse() {
-        SigmaRule rule =
-                SigmaRule.fromYaml(
-                        SigmaRuleTests.ruleWith(Map.of("falsepositives", "[null]", "fields", "[5]")), true);
+    public void testNonStringFieldParses() {
+        SigmaRule rule = SigmaRule.fromYaml(SigmaRuleTests.ruleWith("fields", "[5]"), true);
 
         Assert.assertTrue(
                 rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
-        Assert.assertEquals(Collections.singletonList(null), rule.getFalsePositives());
         Assert.assertEquals(List.of(5), rule.getFields());
+    }
+
+    public void testNullFalsePositiveIsDropped() {
+        SigmaRule rule =
+                SigmaRule.fromYaml(SigmaRuleTests.ruleWith("falsepositives", "[null,\"qa reason\"]"), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of("qa reason"), rule.getFalsePositives());
+    }
+
+    public void testNullMetadataReferenceIsDropped() {
+        SigmaRule rule =
+                SigmaRule.fromYaml(
+                        SigmaRuleTests.ruleWith(
+                                "metadata",
+                                "{\"title\":\"qa rule\",\"references\":[null,\"https://qa.example/ref\"]}"),
+                        true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of("https://qa.example/ref"), rule.getReferences());
+    }
+
+    public void testOnlyNullFalsePositiveGivesEmptyList() {
+        SigmaRule rule = SigmaRule.fromYaml(SigmaRuleTests.ruleWith("falsepositives", "[null]"), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of(), rule.getFalsePositives());
+    }
+
+    public void testOnlyNullReferenceGivesEmptyList() {
+        SigmaRule rule = SigmaRule.fromYaml(SigmaRuleTests.ruleWith("references", "[null]"), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of(), rule.getReferences());
     }
 }
