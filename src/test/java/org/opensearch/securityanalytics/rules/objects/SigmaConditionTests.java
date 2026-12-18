@@ -262,6 +262,15 @@ public class SigmaConditionTests extends OpenSearchTestCase {
         assertNotNull(parse(condition, "sel_and_or_not"));
     }
 
+    public void testOperatorWordsInsideHyphenatedNamesAndPatternsAreNotCounted() throws Exception {
+        String condition = chain("sel-or", "or", SigmaCondition.MAX_CONDITION_OPERATORS + 1);
+        assertNotNull(parse(condition, "sel-or"));
+        condition = chain("1 of or*", "or", SigmaCondition.MAX_CONDITION_OPERATORS + 1);
+        assertNotNull(parse(condition, "or_selection"));
+        condition = chain("1 of OR", "or", SigmaCondition.MAX_CONDITION_OPERATORS + 1);
+        assertNotNull(parse(condition, "OR"));
+    }
+
     public void testStackOverflowWhileParsingIsReportedAsAConditionError() throws Exception {
         // A detection lookup that overflows stands in for a parse too deep for the stack: what
         // reaches the caller must be a condition error, never the StackOverflowError itself.
@@ -352,11 +361,40 @@ public class SigmaConditionTests extends OpenSearchTestCase {
         Assert.assertEquals(5.0, aggregation.getThreshold(), 0.0);
     }
 
+    public void testAggregationFieldWithAnOperatorWordKeepsItsCase() throws Exception {
+        SigmaDetections dets = SigmaConditionTests.detections("sel1");
+        AggregationItem aggregation =
+                new SigmaCondition("sel1 | count(process.OR) by NOT.host > 5", dets).parsed().getRight();
+        Assert.assertEquals("process.OR", aggregation.getAggField());
+        Assert.assertEquals("NOT.host", aggregation.getGroupByField());
+    }
+
     // --- Identifiers ---
 
     public void testParenthesizedLoneIdentifierIsParsed() throws Exception {
         Assert.assertNotNull(SigmaConditionTests.parse("(sel1)", "sel1"));
         Assert.assertNotNull(SigmaConditionTests.parse("( 1 of sel* )", "sel1", "sel2"));
+    }
+
+    public void testHyphenatedIdentifierWithAnOperatorWordKeepsItsCase() throws Exception {
+        ConditionItem item =
+                SigmaConditionTests.parse(
+                        "sel-NOT-admin AND NOT (OR-filter OR filter-AND)",
+                        "sel-NOT-admin",
+                        "OR-filter",
+                        "filter-AND");
+        Assert.assertSame(ConditionAND.class, item.getClass());
+        Assert.assertSame(ConditionNOT.class, item.getArgs().get(1).getLeft().getLeft().getClass());
+    }
+
+    public void testOperatorsNextToParenthesesAndWhitespaceAreNormalized() throws Exception {
+        Assert.assertSame(
+                ConditionNOT.class, SigmaConditionTests.parse("NOT(sel1)", "sel1").getClass());
+        Assert.assertSame(
+                ConditionAND.class,
+                SigmaConditionTests.parse("(sel1)AND(sel2)", "sel1", "sel2").getClass());
+        Assert.assertSame(
+                ConditionOR.class, SigmaConditionTests.parse("sel1\tOR\nsel2", "sel1", "sel2").getClass());
     }
 
     public void testHyphenatedIdentifiersAreParsed() throws Exception {
@@ -375,6 +413,74 @@ public class SigmaConditionTests extends OpenSearchTestCase {
             Assert.assertTrue(
                     e.getMessage(), e.getMessage().contains("Detection 'missing' not defined in detections"));
         }
+    }
+
+    // --- Selectors ---
+
+    private static void assertSelectorMatchesNothing(
+            String condition, String selector, String... identifiers) {
+        SigmaConditionError e =
+                Assert.assertThrows(
+                        condition,
+                        SigmaConditionError.class,
+                        () -> SigmaConditionTests.parse(condition, identifiers));
+        Assert.assertEquals(
+                condition, "Selector '" + selector + "' doesn't match any detection", e.getMessage());
+    }
+
+    public void testSelectorMatchingNoDetectionIsAConditionError() {
+        for (String condition :
+                List.of(
+                        "1 of other*",
+                        "(1 of other*)",
+                        "not 1 of other*",
+                        "sel1 and not 1 of other*",
+                        "sel1 and not (1 of other*)",
+                        "1 of other* | count(field) > 5")) {
+            SigmaConditionTests.assertSelectorMatchesNothing(condition, "1 of other*", "sel1");
+        }
+        SigmaConditionTests.assertSelectorMatchesNothing("any of other*", "any of other*", "sel1");
+        SigmaConditionTests.assertSelectorMatchesNothing(
+                "sel1 or all of other*", "all of other*", "sel1");
+        // Without a wildcard the pattern must match the whole name, and the case counts.
+        SigmaConditionTests.assertSelectorMatchesNothing("1 of sel", "1 of sel", "sel1");
+        SigmaConditionTests.assertSelectorMatchesNothing("1 of SEL*", "1 of SEL*", "sel1");
+    }
+
+    public void testSelectorPatternWithAnOperatorWordKeepsItsCase() throws Exception {
+        ConditionItem item = SigmaConditionTests.parse("1 of OR*", "OR_selection");
+        Assert.assertSame(ConditionOR.class, item.getClass());
+        Assert.assertEquals(1, item.getArgs().size());
+        item = SigmaConditionTests.parse("1 of OR or sel1", "OR", "sel1");
+        Assert.assertSame(ConditionOR.class, item.getClass());
+        Assert.assertSame(ConditionOR.class, item.getArgs().get(0).getLeft().getLeft().getClass());
+        item = SigmaConditionTests.parse("any of Or*", "Or_selection");
+        Assert.assertSame(ConditionOR.class, item.getClass());
+        item = SigmaConditionTests.parse("all of *AND", "selectionAND", "filterAND");
+        Assert.assertSame(ConditionAND.class, item.getClass());
+        Assert.assertEquals(2, item.getArgs().size());
+        // The error quotes the pattern as written.
+        SigmaConditionTests.assertSelectorMatchesNothing("1 of OR*", "1 of OR*", "sel1");
+        SigmaConditionTests.assertSelectorMatchesNothing("1 of NOT", "1 of NOT", "sel1");
+    }
+
+    public void testSelectorsThatMatchAreUnchanged() throws Exception {
+        String[] identifiers = {"sel1", "sel2"};
+        ConditionItem item = SigmaConditionTests.parse("1 of them", identifiers);
+        Assert.assertSame(ConditionOR.class, item.getClass());
+        Assert.assertEquals(2, item.getArgs().size());
+        item = SigmaConditionTests.parse("all of them", identifiers);
+        Assert.assertSame(ConditionAND.class, item.getClass());
+        Assert.assertEquals(2, item.getArgs().size());
+        item = SigmaConditionTests.parse("all of s*l*", identifiers);
+        Assert.assertSame(ConditionAND.class, item.getClass());
+        Assert.assertEquals(2, item.getArgs().size());
+        item = SigmaConditionTests.parse("1 of sel1", identifiers);
+        Assert.assertSame(ConditionOR.class, item.getClass());
+        Assert.assertEquals(1, item.getArgs().size());
+        item = SigmaConditionTests.parse("sel1 and not (1 of sel*)", identifiers);
+        Assert.assertSame(ConditionAND.class, item.getClass());
+        Assert.assertSame(ConditionNOT.class, item.getArgs().get(1).getLeft().getLeft().getClass());
     }
 
     // --- Repeated parses ---
