@@ -135,7 +135,7 @@ public class OSQueryBackend extends QueryBackend {
         this.eqToken = ":";
         this.strQuote = "\"";
         this.reQuote = "";
-        this.reEscape = Arrays.asList("\"");
+        this.reEscape = Arrays.asList("\"", "/");
         this.reEscapeChar = "\\";
         this.reExpression = "%s: /%s/";
         this.cidrExpression = "%s: \"%s\"";
@@ -532,7 +532,41 @@ public class OSQueryBackend extends QueryBackend {
     }
 
     private Object convertValueRe(SigmaRegularExpression re) {
-        return toLuceneRegex(re.getRegexp(), re.escape(this.reEscape, this.reEscapeChar));
+        return toLuceneRegex(re.getRegexp(), escapeRe(re.getRegexp(), this.reEscape, this.reEscapeChar));
+    }
+
+    /**
+     * Escapes a Sigma regular expression for a Lucene regexp query written as {@code field: /pattern/}.
+     *
+     * <p>The query parser hands the text between the slashes to Lucene's {@code RegExp} as it is, so
+     * an escape the rule already has ({@code \.}, {@code \d}, {@code \/}, {@code \"}) has to reach
+     * Lucene unchanged. Doubling its backslash would turn {@code \.} into a literal backslash followed
+     * by any character, and the rule would be accepted and never match.
+     *
+     * <p>Only a character of {@code escaped} that the rule left unescaped gets a backslash: an
+     * unescaped {@code /} would end the regexp early, and an unescaped {@code "} would open a Lucene
+     * string literal.
+     *
+     * @param regex the Sigma pattern as written.
+     * @param escaped the characters to escape when the pattern has not escaped them.
+     * @param escapeChar the escape character, a backslash.
+     * @return the pattern as Lucene's query parser has to receive it.
+     */
+    static String escapeRe(String regex, List<String> escaped, String escapeChar) {
+        StringBuilder out = new StringBuilder(regex.length() + 8);
+        for (int i = 0; i < regex.length(); i++) {
+            char c = regex.charAt(i);
+            if (c == '\\' && i + 1 < regex.length()) {
+                // An escape the rule wrote: keep it and the character it escapes as they are.
+                out.append(c).append(regex.charAt(++i));
+            } else {
+                if (escaped.contains(String.valueOf(c))) {
+                    out.append(escapeChar);
+                }
+                out.append(c);
+            }
+        }
+        return out.toString();
     }
 
     /**
@@ -561,10 +595,10 @@ public class OSQueryBackend extends QueryBackend {
      * @return a pattern with Sigma's anchoring semantics under Lucene's whole-term match.
      */
     private static String toLuceneRegex(String rawPattern, String escapedPattern) {
-        // Whether a trailing $ is an anchor depends on the backslashes before it, and escaping has
-        // already doubled those — so the anchors are read off the raw pattern. Escaping only inserts
-        // backslashes before a quote or a backslash, never before ^ or $, so an anchor sits at the
-        // same end of both strings and can be trimmed off the escaped one.
+        // Whether a trailing $ is an anchor depends on the backslashes before it, so the anchors are
+        // read off the raw pattern. Escaping only inserts a backslash before an unescaped quote or
+        // slash, never before ^ or $, so an anchor sits at the same end of both strings and can be
+        // trimmed off the escaped one.
         boolean anchoredStart = rawPattern.startsWith("^");
         boolean anchoredEnd = endsWithAnchor(rawPattern);
         String regex =
