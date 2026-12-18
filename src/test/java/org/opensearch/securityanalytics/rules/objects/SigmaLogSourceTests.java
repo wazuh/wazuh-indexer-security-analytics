@@ -63,6 +63,19 @@ public class SigmaLogSourceTests extends OpenSearchTestCase {
         Assert.assertEquals(expectedLogSource.getCategory(), actualLogSource.getCategory());
     }
 
+    public void testSigmaLogSourceFromDictNullValues() throws SigmaLogsourceError {
+        Map<String, Object> logSourceMap = new HashMap<>();
+        logSourceMap.put("product", "qa-product");
+        logSourceMap.put("category", null);
+        logSourceMap.put("service", null);
+
+        SigmaLogSource actualLogSource = SigmaLogSource.fromDict(logSourceMap);
+
+        Assert.assertEquals("qa-product", actualLogSource.getProduct());
+        Assert.assertEquals("", actualLogSource.getCategory());
+        Assert.assertEquals("", actualLogSource.getService());
+    }
+
     public void testSigmaLogSourceEmpty() {
         Exception exception = assertThrows(SigmaLogsourceError.class, () -> {
             new SigmaLogSource(null, null, null);

@@ -4,6 +4,8 @@
  */
 package org.opensearch.securityanalytics.rules.objects;
 
+import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
+
 public class SigmaRuleTag {
 
     private String namespace;
@@ -15,7 +17,10 @@ public class SigmaRuleTag {
         this.name = name;
     }
 
-    public static SigmaRuleTag fromStr(String tag) {
+    public static SigmaRuleTag fromStr(String tag) throws SigmaError {
+        if (tag == null || tag.indexOf('.') < 0) {
+            throw new SigmaError("Sigma tag '" + tag + "' must be a dotted namespace.name pair");
+        }
         String[] tagParts = tag.split("\\.", 2);
         return new SigmaRuleTag(tagParts[0], tagParts[1]);
     }

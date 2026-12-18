@@ -29,17 +29,17 @@ public class SigmaLogSource {
 
     protected static SigmaLogSource fromDict(Map<String, Object> logSource) throws SigmaLogsourceError {
         String product = "";
-        if (logSource.containsKey("product")) {
+        if (logSource.get("product") != null) {
             product = logSource.get("product").toString();
         }
 
         String category = "";
-        if (logSource.containsKey("category")) {
+        if (logSource.get("category") != null) {
             category = logSource.get("category").toString();
         }
 
         String service = "";
-        if (logSource.containsKey("service")) {
+        if (logSource.get("service") != null) {
             service = logSource.get("service").toString();
         }
         return new SigmaLogSource(product, category, service);

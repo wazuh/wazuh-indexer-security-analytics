@@ -21,9 +21,11 @@ import org.opensearch.securityanalytics.rules.exceptions.CompositeSigmaErrors;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaConditionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaDetectionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaLevelError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaLogsourceError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaModifierError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaRegularExpressionError;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaStatusError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaContainsModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaEndswithModifier;
@@ -39,9 +41,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 public class SigmaRuleTests extends OpenSearchTestCase {
 
@@ -384,5 +389,237 @@ public class SigmaRuleTests extends OpenSearchTestCase {
                 List.of("Unknown"),
                 SigmaLevel.CRITICAL,
                 new CompositeSigmaErrors());
+    }
+
+    /**
+     * A rule body shaped like the ones the Content Manager sends, with each key of {@code changes}
+     * set to its raw JSON value.
+     */
+    private static String ruleWith(Map<String, String> changes) {
+        Map<String, String> rule = new LinkedHashMap<>();
+        rule.put("id", "\"5e8a2c4d-7b1f-4e3a-9c6d-2f4b8a1e7c3d\"");
+        rule.put("metadata", "{\"title\":\"qa rule\"}");
+        rule.put("status", "\"experimental\"");
+        rule.put("level", "\"low\"");
+        rule.put("tags", "[\"qa.alpha\"]");
+        rule.put("logsource", "{\"product\":\"qa-product\"}");
+        rule.put("detection", "{\"condition\":\"sel\",\"sel\":{\"event.action\":\"qa\"}}");
+        rule.putAll(changes);
+        return rule.entrySet().stream()
+                .map(entry -> "\"" + entry.getKey() + "\":" + entry.getValue())
+                .collect(Collectors.joining(",", "{", "}"));
+    }
+
+    private static String ruleWith(String field, String value) {
+        return SigmaRuleTests.ruleWith(Map.of(field, value));
+    }
+
+    /**
+     * Asserts that {@code body} parses with exactly one error, of {@code type} and {@code message}.
+     */
+    private static void assertOnlyError(
+            String body, Class<? extends SigmaError> type, String message) {
+        List<SigmaError> errors = SigmaRule.fromYaml(body, true).getErrors().getErrors();
+        Assert.assertEquals(body + " " + errors, 1, errors.size());
+        Assert.assertEquals(body, type, errors.get(0).getClass());
+        Assert.assertEquals(body, message, errors.get(0).getMessage());
+    }
+
+    public void testTagWithoutDotIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("tags", "[\"qa-nodot\"]"),
+                SigmaError.class,
+                "Sigma tag 'qa-nodot' must be a dotted namespace.name pair");
+    }
+
+    public void testEmptyTagIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("tags", "[\"\"]"),
+                SigmaError.class,
+                "Sigma tag '' must be a dotted namespace.name pair");
+    }
+
+    public void testNullTagIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("tags", "[null]"),
+                SigmaError.class,
+                "Sigma tag 'null' must be a dotted namespace.name pair");
+    }
+
+    public void testTagsThatAreNotAListOfStringsAreReported() {
+        for (String tags : List.of("\"qa.alpha\"", "[5]", "{\"a\":\"b\"}")) {
+            SigmaRuleTests.assertOnlyError(
+                    SigmaRuleTests.ruleWith("tags", tags),
+                    SigmaError.class,
+                    "Sigma rule tags must be a list of strings");
+        }
+    }
+
+    public void testSeveralBadTagsAreReportedInOneError() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("tags", "[\"qa-one\",\"qa.alpha\",\"qa-two\"]"),
+                SigmaError.class,
+                "Sigma tag 'qa-one' must be a dotted namespace.name pair; "
+                        + "Sigma tag 'qa-two' must be a dotted namespace.name pair");
+    }
+
+    public void testTagsWithAnEmptyPartOrSeveralDotsParse() {
+        SigmaRule rule =
+                SigmaRule.fromYaml(
+                        SigmaRuleTests.ruleWith("tags", "[\".x\",\"x.\",\"qa.alpha.beta\"]"), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(
+                List.of("", "x", "qa"),
+                rule.getTags().stream().map(SigmaRuleTag::getNamespace).collect(Collectors.toList()));
+        Assert.assertEquals(
+                List.of("x", "", "alpha.beta"),
+                rule.getTags().stream().map(SigmaRuleTag::getName).collect(Collectors.toList()));
+    }
+
+    public void testNullLevelIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("level", "null"),
+                SigmaLevelError.class,
+                "Sigma rule level cannot be null");
+    }
+
+    public void testNullStatusIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("status", "null"),
+                SigmaStatusError.class,
+                "Sigma rule status cannot be null");
+    }
+
+    public void testLevelAndStatusInAnyCaseParse() {
+        SigmaRule rule =
+                SigmaRule.fromYaml(
+                        SigmaRuleTests.ruleWith(Map.of("level", "\"LOW\"", "status", "\"Stable\"")), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(SigmaLevel.LOW, rule.getLevel());
+        Assert.assertEquals(SigmaStatus.STABLE, rule.getStatus());
+    }
+
+    public void testDetectionThatIsNotAnObjectIsReported() {
+        for (String detection : List.of("\"x\"", "7", "[]")) {
+            SigmaRuleTests.assertOnlyError(
+                    SigmaRuleTests.ruleWith("detection", detection),
+                    SigmaDetectionError.class,
+                    "Sigma rule detection must be an object");
+        }
+    }
+
+    public void testNullDetectionIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("detection", "null"),
+                SigmaDetectionError.class,
+                "Sigma rule must have a detection definitions");
+    }
+
+    public void testReferencesThatAreNotAListAreReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("references", "\"x\""),
+                SigmaError.class,
+                "Sigma rule references must be a list of strings");
+    }
+
+    public void testNonStringMetadataReferenceIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("metadata", "{\"title\":\"qa rule\",\"references\":[5]}"),
+                SigmaError.class,
+                "Sigma rule references must be a list of strings");
+    }
+
+    public void testFalsePositivesThatAreNotAListAreReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("falsepositives", "\"x\""),
+                SigmaError.class,
+                "Sigma rule falsepositives must be a list of strings");
+    }
+
+    public void testNonStringFalsePositiveIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("falsepositives", "[5]"),
+                SigmaError.class,
+                "Sigma rule falsepositives must be a list of strings");
+    }
+
+    public void testFieldsThatAreNotAListAreReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("fields", "\"x\""),
+                SigmaError.class,
+                "Sigma rule fields must be a list");
+    }
+
+    public void testWcsErrorIsReportedAfterAListError() {
+        WCSFieldValidator.initFromFieldSet(Set.of("event.action"));
+        try {
+            String body =
+                    SigmaRuleTests.ruleWith(
+                            Map.of(
+                                    "falsepositives",
+                                    "\"x\"",
+                                    "detection",
+                                    "{\"condition\":\"sel\",\"sel\":{\"qa.unknown\":\"x\"}}"));
+            List<SigmaError> errors = SigmaRule.fromYaml(body, true).getErrors().getErrors();
+
+            Assert.assertEquals(errors.toString(), 2, errors.size());
+            Assert.assertEquals(
+                    "Sigma rule falsepositives must be a list of strings", errors.get(0).getMessage());
+            Assert.assertEquals(
+                    "The following fields are not part of the Wazuh Common Schema (WCS): [qa.unknown]",
+                    errors.get(1).getMessage());
+        } finally {
+            WCSFieldValidator.reset();
+        }
+    }
+
+    public void testNonStringFieldParses() {
+        SigmaRule rule = SigmaRule.fromYaml(SigmaRuleTests.ruleWith("fields", "[5]"), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of(5), rule.getFields());
+    }
+
+    public void testNullFalsePositiveIsDropped() {
+        SigmaRule rule =
+                SigmaRule.fromYaml(SigmaRuleTests.ruleWith("falsepositives", "[null,\"qa reason\"]"), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of("qa reason"), rule.getFalsePositives());
+    }
+
+    public void testNullMetadataReferenceIsDropped() {
+        SigmaRule rule =
+                SigmaRule.fromYaml(
+                        SigmaRuleTests.ruleWith(
+                                "metadata",
+                                "{\"title\":\"qa rule\",\"references\":[null,\"https://qa.example/ref\"]}"),
+                        true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of("https://qa.example/ref"), rule.getReferences());
+    }
+
+    public void testOnlyNullFalsePositiveGivesEmptyList() {
+        SigmaRule rule = SigmaRule.fromYaml(SigmaRuleTests.ruleWith("falsepositives", "[null]"), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of(), rule.getFalsePositives());
+    }
+
+    public void testOnlyNullReferenceGivesEmptyList() {
+        SigmaRule rule = SigmaRule.fromYaml(SigmaRuleTests.ruleWith("references", "[null]"), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(List.of(), rule.getReferences());
     }
 }

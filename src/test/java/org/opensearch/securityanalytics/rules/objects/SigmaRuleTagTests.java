@@ -5,11 +5,12 @@
 package org.opensearch.securityanalytics.rules.objects;
 
 import org.junit.Assert;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
 import org.opensearch.test.OpenSearchTestCase;
 
 public class SigmaRuleTagTests extends OpenSearchTestCase {
 
-    public void testSigmaRuleTagFromStr() {
+    public void testSigmaRuleTagFromStr() throws SigmaError {
         SigmaRuleTag actualRuleTag = SigmaRuleTag.fromStr("namespace.name");
         SigmaRuleTag expectedRuleTag = new SigmaRuleTag("namespace", "name");
 
@@ -18,17 +19,24 @@ public class SigmaRuleTagTests extends OpenSearchTestCase {
     }
 
     public void testSigmaRuleTagFromStrNoDot() {
-        Exception exception = assertThrows(ArrayIndexOutOfBoundsException.class, () -> {
-            SigmaRuleTag.fromStr("tag");
-        });
+        SigmaError exception = Assert.assertThrows(SigmaError.class, () -> SigmaRuleTag.fromStr("tag"));
 
-        String expectedMessage = "Index 1 out of bounds for length 1";
-        String actualMessage = exception.getMessage();
-
-        assertTrue(actualMessage.contains(expectedMessage));
+        Assert.assertEquals("Sigma tag 'tag' must be a dotted namespace.name pair", exception.getMessage());
     }
 
-    public void testSigmaRuleTagFromStr3Dots() {
+    public void testSigmaRuleTagFromStrEmpty() {
+        SigmaError exception = Assert.assertThrows(SigmaError.class, () -> SigmaRuleTag.fromStr(""));
+
+        Assert.assertEquals("Sigma tag '' must be a dotted namespace.name pair", exception.getMessage());
+    }
+
+    public void testSigmaRuleTagFromStrNull() {
+        SigmaError exception = Assert.assertThrows(SigmaError.class, () -> SigmaRuleTag.fromStr(null));
+
+        Assert.assertEquals("Sigma tag 'null' must be a dotted namespace.name pair", exception.getMessage());
+    }
+
+    public void testSigmaRuleTagFromStr3Dots() throws SigmaError {
         SigmaRuleTag actualRuleTag = SigmaRuleTag.fromStr("namespace.subnamespace.tag");
         SigmaRuleTag expectedRuleTag = new SigmaRuleTag("namespace", "subnamespace.tag");
 
