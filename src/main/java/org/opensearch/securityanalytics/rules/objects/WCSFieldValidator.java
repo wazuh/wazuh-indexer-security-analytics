@@ -24,8 +24,13 @@ import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaCompareModifier;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaModifier;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaModifierFacade;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -34,7 +39,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 /**
- * Validates that detection fields belong to the Wazuh Common Schema (WCS).
+ * Validates that detection fields belong to the Wazuh Common Schema (WCS), and that the fields
+ * compared with {@code lt}, {@code lte}, {@code gt} or {@code gte} are numeric in it.
  *
  * <p>WCS fields are resolved from the mapping of the events index template, and refreshed whenever
  * that mapping changes, via {@link #initFromMetadata(Metadata)}.
@@ -53,9 +59,28 @@ public class WCSFieldValidator {
      */
     private static final String EVENTS_TEMPLATE_PREFIX = "wazuh-events-v5-";
 
-    /** WCS fields resolved from the index mapping. */
-    private static final AtomicReference<Set<String>> wcsFields =
-            new AtomicReference<>(Collections.emptySet());
+    /**
+     * Mapping types that {@code lt}, {@code lte}, {@code gt} and {@code gte} can compare: the range
+     * these modifiers compile to compares numbers only on these types.
+     */
+    private static final Set<String> NUMERIC_TYPES =
+            Set.of(
+                    "long",
+                    "integer",
+                    "short",
+                    "byte",
+                    "double",
+                    "float",
+                    "half_float",
+                    "scaled_float",
+                    "unsigned_long");
+
+    /**
+     * WCS fields resolved from the index mapping, each with its mapping type ({@code null} when its
+     * definition declares none).
+     */
+    private static final AtomicReference<Map<String, String>> wcsFields =
+            new AtomicReference<>(Collections.emptyMap());
 
     /**
      * Mapping of the last load attempt, so an unchanged template is neither reparsed nor, if it
@@ -90,7 +115,7 @@ public class WCSFieldValidator {
             return;
         }
 
-        Set<String> fields = new HashSet<>();
+        Map<String, String> fields = new HashMap<>();
         Map<String, Object> sourceMap =
                 XContentHelper.convertToMap(mapping.compressedReference(), true, MediaTypeRegistry.JSON)
                         .v2();
@@ -109,7 +134,10 @@ public class WCSFieldValidator {
                         if (tplBody instanceof Map) {
                             Object pathMatch = ((Map<?, ?>) tplBody).get("path_match");
                             if (pathMatch instanceof String && !((String) pathMatch).isEmpty()) {
-                                fields.add((String) pathMatch);
+                                Object tplMapping = ((Map<?, ?>) tplBody).get("mapping");
+                                fields.put(
+                                        (String) pathMatch,
+                                        tplMapping instanceof Map<?, ?> m ? WCSFieldValidator.typeOf(m) : null);
                             }
                         }
                     }
@@ -120,10 +148,10 @@ public class WCSFieldValidator {
         // Extract from properties (recursive)
         Object properties = sourceMap.get("properties");
         if (properties instanceof Map) {
-            extractProperties((Map<?, ?>) properties, "", fields);
+            WCSFieldValidator.extractProperties((Map<?, ?>) properties, "", fields);
         }
 
-        wcsFields.set(Collections.unmodifiableSet(fields));
+        wcsFields.set(Collections.unmodifiableMap(fields));
 
         log.info(
                 "WCS field validator initialized with {} fields from index template [{}]",
@@ -132,18 +160,23 @@ public class WCSFieldValidator {
     }
 
     /**
-     * Initialize from a raw set of field names (for testing or manual override).
+     * Initialize from a raw set of field names (for testing or manual override). The fields get no
+     * mapping type, so no comparison on them is refused.
      *
      * @param fields the set of field names to use as the valid WCS fields
      */
     public static void initFromFieldSet(Set<String> fields) {
-        wcsFields.set(Collections.unmodifiableSet(new HashSet<>(fields)));
+        Map<String, String> untyped = new HashMap<>();
+        for (String field : fields) {
+            untyped.put(field, null);
+        }
+        wcsFields.set(Collections.unmodifiableMap(untyped));
         loadedMapping.set(null);
     }
 
     /** Reset the validator to uninitialized state (for testing). */
     public static void reset() {
-        wcsFields.set(Collections.emptySet());
+        wcsFields.set(Collections.emptyMap());
         loadedMapping.set(null);
     }
 
@@ -164,10 +197,10 @@ public class WCSFieldValidator {
      */
     public static List<String> findUnknownFields(Map<String, Object> detectionMap) {
         Set<String> referencedFields = new HashSet<>();
-        extractFields(detectionMap, referencedFields);
+        WCSFieldValidator.extractFields(detectionMap, referencedFields, new HashSet<>());
 
         return referencedFields.stream()
-                .filter(f -> !isWCSField(f))
+                .filter(f -> !WCSFieldValidator.isWCSField(f))
                 .sorted()
                 .collect(Collectors.toList());
     }
@@ -180,11 +213,59 @@ public class WCSFieldValidator {
      * @return true if the field is in the WCS set, or if the validator is uninitialized
      */
     public static boolean isWCSField(String field) {
-        if (field == null || field.isEmpty() || !isInitialized()) {
+        if (field == null || field.isEmpty() || !WCSFieldValidator.isInitialized()) {
             return true;
         }
 
-        return wcsFields.get().contains(field);
+        return wcsFields.get().containsKey(field);
+    }
+
+    /**
+     * Find the fields the detection compares with {@code lt}, {@code lte}, {@code gt} or {@code gte}
+     * whose WCS mapping type is not numeric. A field without a known type, or not in WCS, is not
+     * listed.
+     *
+     * @param detectionMap the raw detection map from the YAML
+     * @return each such field with its type, as {@code field (type)}, sorted (empty if none)
+     */
+    static List<String> findNonNumericComparedFields(Map<String, Object> detectionMap) {
+        Set<String> comparedFields = new HashSet<>();
+        WCSFieldValidator.extractFields(detectionMap, new HashSet<>(), comparedFields);
+
+        Map<String, String> types = wcsFields.get();
+        return comparedFields.stream()
+                .filter(f -> types.get(f) != null && !NUMERIC_TYPES.contains(types.get(f)))
+                .sorted()
+                .map(f -> f + " (" + types.get(f) + ")")
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Checks whether the modifier chain of a detection key, as the parser splits it, holds {@code
+     * lt}, {@code lte}, {@code gt} or {@code gte}.
+     *
+     * @param key the detection key, the field name followed by its modifiers
+     * @return true if one of the modifiers compares numbers
+     */
+    private static boolean comparesNumbers(String key) {
+        String[] tokens = key.split("\\|");
+        for (int i = 1; i < tokens.length; i++) {
+            Class<? extends SigmaModifier> modifier = SigmaModifierFacade.getModifier(tokens[i]);
+            if (modifier != null && SigmaCompareModifier.class.isAssignableFrom(modifier)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The mapping type of a field definition.
+     *
+     * @param definition the field definition from the mapping
+     * @return its {@code type}, or {@code null} when it declares none
+     */
+    private static String typeOf(Map<?, ?> definition) {
+        return definition.get("type") instanceof String type ? type : null;
     }
 
     /**
@@ -193,9 +274,12 @@ public class WCSFieldValidator {
      *
      * @param map the map to extract fields from
      * @param fields the set to add found fields to
+     * @param comparedFields the set to add the fields compared with {@code lt}, {@code lte}, {@code
+     *     gt} or {@code gte} to
      */
     @SuppressWarnings("unchecked")
-    private static void extractFields(Map<String, Object> map, Set<String> fields) {
+    private static void extractFields(
+            Map<String, Object> map, Set<String> fields, Set<String> comparedFields) {
         if (map == null) {
             return;
         }
@@ -216,12 +300,16 @@ public class WCSFieldValidator {
                             innerKey.contains("|") ? innerKey.substring(0, innerKey.indexOf('|')) : innerKey;
                     if (!fieldName.isEmpty()) {
                         fields.add(fieldName);
+                        if (WCSFieldValidator.comparesNumbers(innerKey)) {
+                            comparedFields.add(fieldName);
+                        }
                     }
                 }
             } else if (val instanceof List) {
                 for (Object item : (List<Object>) val) {
-                    if (item instanceof Map) {
-                        extractFields(Collections.singletonMap(key, item), fields);
+                    if (item instanceof Map || item instanceof List) {
+                        WCSFieldValidator.extractFields(
+                                Collections.singletonMap(key, item), fields, comparedFields);
                     }
                 }
             }
@@ -233,10 +321,11 @@ public class WCSFieldValidator {
      *
      * @param properties the properties map from the mapping
      * @param prefix the current field path prefix
-     * @param fields the set to add the full field paths to
+     * @param fields the map to add the full field paths, with their mapping type, to
      */
     @SuppressWarnings("unchecked")
-    private static void extractProperties(Map<?, ?> properties, String prefix, Set<String> fields) {
+    private static void extractProperties(
+            Map<?, ?> properties, String prefix, Map<String, String> fields) {
         for (Map.Entry<?, ?> entry : properties.entrySet()) {
             String key = entry.getKey().toString();
             String fullPath = prefix.isEmpty() ? key : prefix + "." + key;
@@ -246,29 +335,42 @@ public class WCSFieldValidator {
                 if (propDef.containsKey("properties")) {
                     Object nested = propDef.get("properties");
                     if (nested instanceof Map) {
-                        extractProperties((Map<?, ?>) nested, fullPath, fields);
+                        WCSFieldValidator.extractProperties((Map<?, ?>) nested, fullPath, fields);
                     }
                 } else {
-                    fields.add(fullPath);
+                    fields.put(fullPath, WCSFieldValidator.typeOf(propDef));
                 }
             }
         }
     }
 
     /**
-     * Validate detection fields and throw if unknown fields found.
+     * Validate detection fields and throw if unknown fields are found, or fields compared with {@code
+     * lt}, {@code lte}, {@code gt} or {@code gte} that are not numeric.
      *
      * @param detectionMap the raw detection map from the YAML
-     * @throws SigmaError if unknown WCS fields are found in the detection map
+     * @throws SigmaError if unknown WCS fields, or non-numeric compared fields, are found in the
+     *     detection map
      */
     public static void validateDetectionFields(Map<String, Object> detectionMap) throws SigmaError {
         if (detectionMap == null) {
             return;
         }
-        List<String> unknownFields = findUnknownFields(detectionMap);
+        List<String> errors = new ArrayList<>();
+        List<String> unknownFields = WCSFieldValidator.findUnknownFields(detectionMap);
         if (!unknownFields.isEmpty()) {
-            throw new SigmaError(
+            errors.add(
                     "The following fields are not part of the Wazuh Common Schema (WCS): " + unknownFields);
+        }
+        List<String> nonNumericFields = WCSFieldValidator.findNonNumericComparedFields(detectionMap);
+        if (!nonNumericFields.isEmpty()) {
+            errors.add(
+                    "The lt, lte, gt and gte modifiers compare numbers, but the following fields are not"
+                            + " numeric in the Wazuh Common Schema (WCS): "
+                            + nonNumericFields);
+        }
+        if (!errors.isEmpty()) {
+            throw new SigmaError(String.join(". ", errors));
         }
     }
 
