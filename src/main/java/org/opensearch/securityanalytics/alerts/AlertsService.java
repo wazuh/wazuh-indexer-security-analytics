@@ -311,11 +311,13 @@ public class AlertsService {
     /**
      * @param getAlertsResponse GetAlerts API response
      * @param getDetectorResponse GetDetector API response
+     * @param notFoundIds requested alert ids that the lookup did not find, reported as missing
      * @param actionListener Action Listener
      */
     public void ackknowledgeAlerts(
             org.opensearch.commons.alerting.action.GetAlertsResponse getAlertsResponse,
             GetDetectorResponse getDetectorResponse,
+            List<String> notFoundIds,
             ActionListener<AckAlertsResponse> actionListener) {
         Map<String, List<String>> alertsByMonitor = new HashMap<>();
         for (Alert alert : getAlertsResponse.getAlerts()) {
@@ -330,7 +332,7 @@ public class AlertsService {
                             @Override
                             public void onResponse(Collection<AcknowledgeAlertResponse> responses) {
                                 final List<AlertDto> acks = new ArrayList<>(), fails = new ArrayList<>();
-                                final ArrayList<String> misses = new ArrayList<>();
+                                final ArrayList<String> misses = new ArrayList<>(notFoundIds);
                                 for (AcknowledgeAlertResponse acknowledgeAlertResponse : responses) {
                                     acks.addAll(
                                             acknowledgeAlertResponse.getAcknowledged().stream()
