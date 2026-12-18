@@ -17,6 +17,7 @@ import org.opensearch.securityanalytics.rules.modifiers.SigmaListModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaModifierFacade;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaValueModifier;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaWideModifier;
 import org.opensearch.securityanalytics.rules.types.SigmaNull;
 import org.opensearch.securityanalytics.rules.types.SigmaString;
 import org.opensearch.securityanalytics.rules.types.SigmaType;
@@ -60,6 +61,7 @@ public class SigmaDetectionItem {
     }
 
     private void applyModifiers() throws SigmaModifierError, SigmaValueError, SigmaRegularExpressionError {
+        SigmaWideModifier.checkFollowedByEncoding(this.modifiers);
         List<Class<? extends SigmaModifier>> appliedModifiers = new ArrayList<>();
 
         for (Class<? extends SigmaModifier> modifier: modifiers) {
