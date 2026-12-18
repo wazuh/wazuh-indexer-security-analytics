@@ -227,7 +227,7 @@ public class SigmaRule {
         }
 
         SigmaLevel level = null;
-        if (rule.containsKey("level")) {
+        if (rule.get("level") != null) {
             try {
                 level = SigmaLevel.valueOf(rule.get("level").toString().toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException ex) {
@@ -238,7 +238,7 @@ public class SigmaRule {
         }
 
         SigmaStatus status = null;
-        if (rule.containsKey("status")) {
+        if (rule.get("status") != null) {
             try {
                 status = SigmaStatus.valueOf(rule.get("status").toString().toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException ex) {

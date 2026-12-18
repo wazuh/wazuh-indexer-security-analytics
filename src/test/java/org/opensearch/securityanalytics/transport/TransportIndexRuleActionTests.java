@@ -226,4 +226,12 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
     public void testNonStringTagAnswersBadRequest() {
         this.assertBadRequest("tags", "[5]", "Sigma rule tags must be a list of strings");
     }
+
+    public void testNullLevelAnswersBadRequest() {
+        this.assertBadRequest("level", "null", "Sigma rule level cannot be null");
+    }
+
+    public void testNullStatusAnswersBadRequest() {
+        this.assertBadRequest("status", "null", "Sigma rule status cannot be null");
+    }
 }

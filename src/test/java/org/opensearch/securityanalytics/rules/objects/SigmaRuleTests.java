@@ -21,9 +21,11 @@ import org.opensearch.securityanalytics.rules.exceptions.CompositeSigmaErrors;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaConditionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaDetectionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaLevelError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaLogsourceError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaModifierError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaRegularExpressionError;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaStatusError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaContainsModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaEndswithModifier;
@@ -473,5 +475,30 @@ public class SigmaRuleTests extends OpenSearchTestCase {
         Assert.assertEquals(
                 List.of("x", "", "alpha.beta"),
                 rule.getTags().stream().map(SigmaRuleTag::getName).collect(Collectors.toList()));
+    }
+
+    public void testNullLevelIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("level", "null"),
+                SigmaLevelError.class,
+                "Sigma rule level cannot be null");
+    }
+
+    public void testNullStatusIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("status", "null"),
+                SigmaStatusError.class,
+                "Sigma rule status cannot be null");
+    }
+
+    public void testLevelAndStatusInAnyCaseParse() {
+        SigmaRule rule =
+                SigmaRule.fromYaml(
+                        SigmaRuleTests.ruleWith(Map.of("level", "\"LOW\"", "status", "\"Stable\"")), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(SigmaLevel.LOW, rule.getLevel());
+        Assert.assertEquals(SigmaStatus.STABLE, rule.getStatus());
     }
 }
