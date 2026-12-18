@@ -230,4 +230,41 @@ public class TransportAcknowledgeAlertsActionTests extends OpenSearchTestCase {
                 "Alerts [alert-of-another-detector] do not belong to detector detector-under-test");
         Assert.assertEquals(0, fake.acks.size());
     }
+
+    /** An unknown id next to a known one is listed once under missing, and only the known one is sent on. */
+    public void testUnknownAlertNextToAKnownOneIsListedAsMissing() {
+        Fake fake = new Fake();
+        fake.found = List.of(TransportAcknowledgeAlertsActionTests.alert(OWN_ALERT, MONITOR_ID));
+        Object outcome =
+                TransportAcknowledgeAlertsActionTests.run(
+                        fake, List.of(OWN_ALERT, UNKNOWN_ALERT, UNKNOWN_ALERT));
+        Assert.assertTrue("got " + outcome, outcome instanceof AckAlertsResponse);
+        AckAlertsResponse response = (AckAlertsResponse) outcome;
+        Assert.assertEquals(1, response.getAcknowledged().size());
+        Assert.assertEquals(OWN_ALERT, response.getAcknowledged().get(0).getId());
+        Assert.assertEquals(0, response.getFailed().size());
+        Assert.assertEquals(List.of(UNKNOWN_ALERT), response.getMissing());
+        Assert.assertEquals(1, fake.acks.size());
+        Assert.assertEquals(MONITOR_ID, fake.acks.get(0).getMonitorId());
+        Assert.assertEquals(List.of(OWN_ALERT), fake.acks.get(0).getAlertIds());
+    }
+
+    /** The ids that Alerting reports as missing stay in the answer next to the ones not found. */
+    public void testMissingKeepsWhatAlertingReports() {
+        Fake fake = new Fake();
+        fake.found =
+                List.of(
+                        TransportAcknowledgeAlertsActionTests.alert(OWN_ALERT, MONITOR_ID),
+                        TransportAcknowledgeAlertsActionTests.alert("alert-in-history", MONITOR_ID));
+        fake.alertingMissing = List.of("alert-in-history");
+        Object outcome =
+                TransportAcknowledgeAlertsActionTests.run(
+                        fake, List.of(OWN_ALERT, "alert-in-history", UNKNOWN_ALERT));
+        Assert.assertTrue("got " + outcome, outcome instanceof AckAlertsResponse);
+        AckAlertsResponse response = (AckAlertsResponse) outcome;
+        Assert.assertEquals(1, response.getAcknowledged().size());
+        Assert.assertEquals(
+                Set.of("alert-in-history", UNKNOWN_ALERT), Set.copyOf(response.getMissing()));
+        Assert.assertEquals(2, response.getMissing().size());
+    }
 }

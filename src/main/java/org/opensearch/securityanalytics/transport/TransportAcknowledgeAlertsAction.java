@@ -149,7 +149,7 @@ public class TransportAcknowledgeAlertsAction
                                                         RestStatus.NOT_FOUND));
                                     } else {
                                         alertsService.ackknowledgeAlerts(
-                                                getAlertsResponse, getDetectorResponse, actionListener);
+                                                getAlertsResponse, getDetectorResponse, missingIds, actionListener);
                                     }
                                 },
                                 actionListener::onFailure);
