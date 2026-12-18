@@ -315,6 +315,25 @@ public class SigmaRule {
             }
         }
 
+        List<String> references =
+                SigmaRule.readStringList(
+                        "references",
+                        (metadata != null
+                                        && metadata.getReferences() != null
+                                        && !metadata.getReferences().isEmpty())
+                                ? metadata.getReferences()
+                                : rule.get("references"),
+                        errors);
+        List<String> falsePositives =
+                SigmaRule.readStringList("falsepositives", rule.get("falsepositives"), errors);
+        List<String> fields = null;
+        Object fieldsObj = rule.get("fields");
+        if (fieldsObj instanceof List) {
+            fields = (List<String>) fieldsObj;
+        } else if (fieldsObj != null) {
+            errors.addError(new SigmaError("Sigma rule fields must be a list"));
+        }
+
         SigmaMitre mitre = null;
         if (rule.containsKey("mitre")) {
             Object mitreObj = rule.get("mitre");
@@ -368,12 +387,6 @@ public class SigmaRule {
                 (metadata != null && metadata.getAuthor() != null)
                         ? metadata.getAuthor()
                         : (rule.get("author") != null ? rule.get("author").toString() : null);
-        List<String> references =
-                (metadata != null
-                                && metadata.getReferences() != null
-                                && !metadata.getReferences().isEmpty())
-                        ? metadata.getReferences()
-                        : (rule.get("references") != null ? (List<String>) rule.get("references") : null);
 
         SigmaRule parsed =
                 new SigmaRule(
@@ -387,8 +400,8 @@ public class SigmaRule {
                         ruleTags,
                         author,
                         ruleDate,
-                        rule.get("fields") != null ? (List<String>) rule.get("fields") : null,
-                        rule.get("falsepositives") != null ? (List<String>) rule.get("falsepositives") : null,
+                        fields,
+                        falsePositives,
                         level,
                         errors,
                         metadata,

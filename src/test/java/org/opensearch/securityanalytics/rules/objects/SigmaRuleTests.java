@@ -44,6 +44,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -516,5 +517,74 @@ public class SigmaRuleTests extends OpenSearchTestCase {
                 SigmaRuleTests.ruleWith("detection", "null"),
                 SigmaDetectionError.class,
                 "Sigma rule must have a detection definitions");
+    }
+
+    public void testReferencesThatAreNotAListAreReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("references", "\"x\""),
+                SigmaError.class,
+                "Sigma rule references must be a list of strings");
+    }
+
+    public void testNonStringMetadataReferenceIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("metadata", "{\"title\":\"qa rule\",\"references\":[5]}"),
+                SigmaError.class,
+                "Sigma rule references must be a list of strings");
+    }
+
+    public void testFalsePositivesThatAreNotAListAreReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("falsepositives", "\"x\""),
+                SigmaError.class,
+                "Sigma rule falsepositives must be a list of strings");
+    }
+
+    public void testNonStringFalsePositiveIsReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("falsepositives", "[5]"),
+                SigmaError.class,
+                "Sigma rule falsepositives must be a list of strings");
+    }
+
+    public void testFieldsThatAreNotAListAreReported() {
+        SigmaRuleTests.assertOnlyError(
+                SigmaRuleTests.ruleWith("fields", "\"x\""),
+                SigmaError.class,
+                "Sigma rule fields must be a list");
+    }
+
+    public void testWcsErrorIsReportedAfterAListError() {
+        WCSFieldValidator.initFromFieldSet(Set.of("event.action"));
+        try {
+            String body =
+                    SigmaRuleTests.ruleWith(
+                            Map.of(
+                                    "falsepositives",
+                                    "\"x\"",
+                                    "detection",
+                                    "{\"condition\":\"sel\",\"sel\":{\"qa.unknown\":\"x\"}}"));
+            List<SigmaError> errors = SigmaRule.fromYaml(body, true).getErrors().getErrors();
+
+            Assert.assertEquals(errors.toString(), 2, errors.size());
+            Assert.assertEquals(
+                    "Sigma rule falsepositives must be a list of strings", errors.get(0).getMessage());
+            Assert.assertEquals(
+                    "The following fields are not part of the Wazuh Common Schema (WCS): [qa.unknown]",
+                    errors.get(1).getMessage());
+        } finally {
+            WCSFieldValidator.reset();
+        }
+    }
+
+    public void testNullFalsePositiveAndNonStringFieldParse() {
+        SigmaRule rule =
+                SigmaRule.fromYaml(
+                        SigmaRuleTests.ruleWith(Map.of("falsepositives", "[null]", "fields", "[5]")), true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        Assert.assertEquals(Collections.singletonList(null), rule.getFalsePositives());
+        Assert.assertEquals(List.of(5), rule.getFields());
     }
 }
