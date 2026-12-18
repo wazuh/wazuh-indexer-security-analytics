@@ -150,6 +150,16 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
                 e.getMessage(), e.getMessage().contains("Sigma condition 'sel and not' is not valid"));
     }
 
+    public void testWideWithoutEncodingAnswersBadRequest() {
+        OpenSearchException e =
+                this.failureWithDetection("  sel:\n" + "    event.action|wide: x\n" + "  condition: sel\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(),
+                e.getMessage().contains("Modifier 'wide' must be followed by 'base64' or 'base64offset'"));
+    }
+
     public void testUndefinedDetectionAnswersBadRequest() {
         // Only the conversion finds this one: the rule itself reads without errors.
         OpenSearchException e = this.failure("sel and missing");

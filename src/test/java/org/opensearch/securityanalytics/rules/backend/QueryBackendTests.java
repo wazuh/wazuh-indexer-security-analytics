@@ -447,6 +447,29 @@ public class QueryBackendTests extends OpenSearchTestCase {
         Assert.assertEquals("mappedA: \"192.168.0.0/14\"", queries.get(0).toString());
     }
 
+    public void testConvertValueWideBase64Offset()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend queryBackend = this.testBackend();
+        List<Object> queries =
+                queryBackend.convertRule(
+                        SigmaRule.fromYaml(
+                                "            title: Test\n"
+                                        + "            id: 6c2e9a41-3f7d-4b58-9e1c-0a8d5f2b7c34\n"
+                                        + "            status: test\n"
+                                        + "            level: critical\n"
+                                        + "            logsource:\n"
+                                        + "                category: test_category\n"
+                                        + "                product: test_product\n"
+                                        + "            detection:\n"
+                                        + "                sel:\n"
+                                        + "                    fieldA1|wide|base64offset|contains: ping\n"
+                                        + "                condition: sel",
+                                false));
+        Assert.assertEquals(
+                "(mappedA: *cABpAG4AZw*) OR (mappedA: *AAaQBuAGcA*) OR (mappedA: *wAGkAbgBnA*)",
+                queries.get(0).toString());
+    }
+
     public void testConvertCompare() throws IOException, SigmaError, CompositeSigmaErrors {
         OSQueryBackend queryBackend = testBackend();
         List<Object> queries =
