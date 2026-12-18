@@ -79,8 +79,17 @@ public class SigmaCondition {
     private final List<Either<List<String>, String>> selector =
             List.of(Either.left(quantifier), Either.right("of"), Either.right(identifierPattern));
 
+    /**
+     * An {@code and}, {@code or} or {@code not} that is an operator. The word is part of a name when
+     * a letter, digit, {@code _}, {@code -} (detection names), {@code *} (selector patterns) or
+     * {@code .} (aggregation fields) touches it, as in {@code sel-NOT-admin}, {@code 1 of OR*} or
+     * {@code process.OR}, and when it is the pattern of a selector, as in {@code 1 of OR}. {@code \b}
+     * only knows the first three.
+     */
     private static final Pattern OPERATOR_PATTERN =
-            Pattern.compile("\\b(and|or|not)\\b", Pattern.CASE_INSENSITIVE);
+            Pattern.compile(
+                    "(?<![A-Za-z0-9_.*-])(?<!\\b(?:1|any|all) of )(and|or|not)(?![A-Za-z0-9_.*-])",
+                    Pattern.CASE_INSENSITIVE);
 
     private final List<String> operators = List.of("not ", " and ", " or ");
 
@@ -125,7 +134,8 @@ public class SigmaCondition {
      * Normalize operators in the condition string to lowercase to ensure they are correctly
      * recognized by the ANTLR lexer, which defines them as lowercase literals. This allows users to
      * write conditions using uppercase operators (e.g., "AND", "OR", "NOT") without causing parsing
-     * errors, while still preserving the case of detection identifiers.
+     * errors, while still preserving the case of the operator words that are part of a name (see
+     * {@link #OPERATOR_PATTERN}).
      *
      * @param condition the condition string to normalize
      * @return the normalized condition string with operators in lowercase

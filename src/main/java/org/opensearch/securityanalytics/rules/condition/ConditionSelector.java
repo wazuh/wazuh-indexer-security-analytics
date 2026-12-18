@@ -18,6 +18,7 @@ public class ConditionSelector {
 
     private int argCount;
     private boolean tokenList;
+    private String quantifier;
     private Either<Class<ConditionAND>, Class<ConditionOR>> condClass;
     private String pattern;
 
@@ -27,6 +28,7 @@ public class ConditionSelector {
     public ConditionSelector(String quantifier, String identifierPattern) {
         this.argCount = 2;
         this.tokenList = true;
+        this.quantifier = quantifier;
 
         if ("1".equals(quantifier) || "any".equals(quantifier)) {
             this.condClass = Either.right(ConditionOR.class);
@@ -53,6 +55,11 @@ public class ConditionSelector {
                 ids.add(Either.left(item instanceof ConditionFieldEqualsValueExpression? AnyOneOf.middleVal((ConditionFieldEqualsValueExpression) item):
                         (item instanceof ConditionValueExpression? AnyOneOf.rightVal((ConditionValueExpression) item): AnyOneOf.leftVal(item))));
             }
+        }
+        if (ids.isEmpty()) {
+            // An empty AND or OR compiles to an empty or unparseable query. pySigma refuses it too.
+            String selector = this.quantifier + " of " + this.pattern;
+            throw new SigmaConditionError("Selector '" + selector + "' doesn't match any detection");
         }
 
         ConditionItem conditionItem;
