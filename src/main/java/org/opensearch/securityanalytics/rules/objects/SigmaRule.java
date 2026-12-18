@@ -294,11 +294,21 @@ public class SigmaRule {
             errors.addError(new SigmaDetectionError("Sigma rule must have a detection definitions"));
         }
 
-        List<String> ruleTagsStr = (List<String>) rule.get("tags");
+        List<String> ruleTagsStr = SigmaRule.readStringList("tags", rule.get("tags"), errors);
         List<SigmaRuleTag> ruleTags = new ArrayList<>();
         if (ruleTagsStr != null) {
+            List<String> tagProblems = new ArrayList<>();
             for (String ruleTag : ruleTagsStr) {
-                ruleTags.add(SigmaRuleTag.fromStr(ruleTag));
+                try {
+                    ruleTags.add(SigmaRuleTag.fromStr(ruleTag));
+                } catch (SigmaError ex) {
+                    tagProblems.add(ex.getMessage());
+                }
+            }
+            // One error for all the tags: the response keys each error by its class, so a second
+            // SigmaError would repeat the key.
+            if (!tagProblems.isEmpty()) {
+                errors.addError(new SigmaError(String.join("; ", tagProblems)));
             }
         }
 
@@ -383,6 +393,31 @@ public class SigmaRule {
                         compliance);
         parsed.setSigmaId(sigmaId);
         return parsed;
+    }
+
+    /**
+     * Reads an optional field of the rule that holds a list of strings. A {@code null} value reads as
+     * absent, and so does a value that is not a list of strings, which is also recorded in {@code
+     * errors}. {@code null} items are kept.
+     *
+     * @param field the name of the field, for the error message
+     * @param value the raw value of the field
+     * @param errors the errors of the rule
+     * @return the list, or {@code null} when the value is absent or of the wrong type
+     */
+    @SuppressWarnings("unchecked")
+    private static List<String> readStringList(
+            String field, Object value, CompositeSigmaErrors errors) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof List
+                && ((List<Object>) value)
+                        .stream().allMatch(item -> item == null || item instanceof String)) {
+            return (List<String>) value;
+        }
+        errors.addError(new SigmaError("Sigma rule " + field + " must be a list of strings"));
+        return null;
     }
 
     /**
