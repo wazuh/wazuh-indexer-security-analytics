@@ -18,7 +18,6 @@ package org.opensearch.securityanalytics.transport;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.StepListener;
 import org.opensearch.action.support.ActionFilters;
@@ -27,6 +26,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.commons.alerting.action.GetAlertsResponse;
+import org.opensearch.commons.alerting.model.Alert;
 import org.opensearch.commons.alerting.model.Table;
 import org.opensearch.commons.authuser.User;
 import org.opensearch.core.action.ActionListener;
@@ -44,6 +44,11 @@ import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
+
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 public class TransportAcknowledgeAlertsAction
         extends HandledTransportAction<AckAlertsRequest, AckAlertsResponse>
@@ -118,11 +123,30 @@ public class TransportAcknowledgeAlertsAction
                                 getAlertsResponseStepListener);
                         getAlertsResponseStepListener.whenComplete(
                                 getAlertsResponse -> {
-                                    if (getAlertsResponse.getAlerts().size() == 0
-                                            || isDetectorAlertsMonitorMismatch(
-                                                    getDetectorResponse.getDetector(), getAlertsResponse)) {
+                                    List<String> foreignIds =
+                                            TransportAcknowledgeAlertsAction.foreignAlertIds(
+                                                    getDetectorResponse.getDetector(), getAlertsResponse);
+                                    List<String> missingIds =
+                                            TransportAcknowledgeAlertsAction.missingAlertIds(
+                                                    request.getAlertIds(), getAlertsResponse);
+                                    if (!foreignIds.isEmpty()) {
                                         actionListener.onFailure(
-                                                new OpenSearchException("Detector alert mapping is not valid"));
+                                                new OpenSearchStatusException(
+                                                        String.format(
+                                                                Locale.ROOT,
+                                                                "Alerts %s do not belong to detector %s",
+                                                                foreignIds,
+                                                                request.getDetectorId()),
+                                                        RestStatus.BAD_REQUEST));
+                                    } else if (getAlertsResponse.getAlerts().isEmpty()) {
+                                        actionListener.onFailure(
+                                                new OpenSearchStatusException(
+                                                        String.format(
+                                                                Locale.ROOT,
+                                                                "Alerts %s are not found for detector %s",
+                                                                missingIds,
+                                                                request.getDetectorId()),
+                                                        RestStatus.NOT_FOUND));
                                     } else {
                                         alertsService.ackknowledgeAlerts(
                                                 getAlertsResponse, getDetectorResponse, actionListener);
@@ -138,10 +162,24 @@ public class TransportAcknowledgeAlertsAction
                 });
     }
 
-    private boolean isDetectorAlertsMonitorMismatch(
+    /** Ids of the alerts found that no monitor of the detector raised. */
+    private static List<String> foreignAlertIds(
             Detector detector, GetAlertsResponse getAlertsResponse) {
         return getAlertsResponse.getAlerts().stream()
-                .anyMatch(alert -> false == detector.getMonitorIds().contains(alert.getMonitorId()));
+                .filter(alert -> false == detector.getMonitorIds().contains(alert.getMonitorId()))
+                .map(Alert::getId)
+                .collect(Collectors.toList());
+    }
+
+    /** Requested alert ids that the lookup did not find, once each, in the order of the request. */
+    private static List<String> missingAlertIds(
+            List<String> requestedIds, GetAlertsResponse getAlertsResponse) {
+        Set<String> foundIds =
+                getAlertsResponse.getAlerts().stream().map(Alert::getId).collect(Collectors.toSet());
+        return requestedIds.stream()
+                .distinct()
+                .filter(id -> false == foundIds.contains(id))
+                .collect(Collectors.toList());
     }
 
     private void setFilterByEnabled(boolean filterByEnabled) {

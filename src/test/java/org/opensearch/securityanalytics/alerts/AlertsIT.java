@@ -593,7 +593,7 @@ public class AlertsIT extends SecurityAnalyticsRestTestCase {
             client().performRequest(post);
             fail();
         } catch (IOException e) {
-            assertTrue(e.getMessage().contains("Detector alert mapping is not valid"));
+            assertTrue(e.getMessage().contains("do not belong to detector"));
         }
     }
 
