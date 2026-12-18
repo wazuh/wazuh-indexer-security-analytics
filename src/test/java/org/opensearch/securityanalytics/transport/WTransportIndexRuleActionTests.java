@@ -24,6 +24,7 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
+import org.opensearch.securityanalytics.rules.types.SigmaRegularExpression;
 import org.opensearch.securityanalytics.util.RuleIndices;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
@@ -127,6 +128,23 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("Detection 'missing' not defined in detections"));
+    }
+
+    public void testRegexTooLongOnceConvertedAnswersBadRequest() {
+        // Within the limit as written, one character over it once padded with .*( and ).*: a
+        // detector's query index could not store the query, so the rule is refused before it is.
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        OpenSearchException e =
+                this.failureWithDetection(
+                        "  sel:\n" + "    event.action|re: '" + pattern + "'\n" + "  condition: sel\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(),
+                e.getMessage()
+                        .contains(
+                                (SigmaRegularExpression.MAX_REGEX_LENGTH + 1)
+                                        + " characters long once converted to a query"));
     }
 
     public void testEmptyKeywordListAnswersBadRequest() {

@@ -28,8 +28,10 @@ public class SigmaRegularExpression implements SigmaType {
 
     /**
      * Longest pattern accepted, in characters: the default of OpenSearch's {@code
-     * index.max_regex_length}, which the generated query is held to anyway. The longest pattern among
-     * the Sigma rules this plugin bundles is 144 characters.
+     * index.max_regex_length}, which the generated query is held to anyway. The query is longer than
+     * the pattern, so the actions that store a rule check it again once converted ({@code
+     * OSQueryBackend.checkRegexLength}). The longest pattern among the Sigma rules this plugin
+     * bundles is 144 characters.
      */
     public static final int MAX_REGEX_LENGTH = 1000;
 
