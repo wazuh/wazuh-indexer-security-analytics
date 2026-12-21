@@ -1827,6 +1827,34 @@ public class QueryBackendTests extends OpenSearchTestCase {
         backend.checkRegexLength();
     }
 
+    /**
+     * The longest regexp of a rule is checked, not the last one: a value too long once converted is
+     * refused when a short one follows it.
+     */
+    public void testRegexListWithALongValueFirstIsRefused() {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        assertRegexTooLong(
+                SigmaRegularExpression.MAX_REGEX_LENGTH + 1,
+                "fieldA1|re:\n"
+                        + "                        - '"
+                        + pattern
+                        + "'\n"
+                        + "                        - 'b'",
+                "sel");
+    }
+
+    /**
+     * {@code contains} wraps the pattern in {@code .*} after its length as written was checked, so a
+     * pattern exactly at the limit as written is ten characters over it once converted.
+     */
+    public void testRegexContainsPastTheLimitIsRefused() {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH);
+        assertRegexTooLong(
+                SigmaRegularExpression.MAX_REGEX_LENGTH + 10,
+                "fieldA1|re|contains: '" + pattern + "'",
+                "sel");
+    }
+
     /** Asserts that a one-selection rule is refused for a regexp of {@code length} characters. */
     private void assertRegexTooLong(int length, String selection, String condition) {
         SigmaValueError e =
