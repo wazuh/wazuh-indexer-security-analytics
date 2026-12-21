@@ -331,8 +331,7 @@ public final class RuleDetectorSync {
                     indexRequest,
                     ActionListener.wrap(
                             r -> {
-                                log.debug(
-                                        "Rebuilt detector [{}] after change to {}", detector.getId(), change);
+                                log.debug("Rebuilt detector [{}] after change to {}", detector.getId(), change);
                                 complete.run();
                             },
                             e -> {
