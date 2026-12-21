@@ -5,6 +5,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#1777](https://github.com/wazuh/wazuh-indexer-plugins/issues/1777) | Add the actions that validate a rule without storing it and that rebuild once the detectors of several rules, used by the Content Manager Sigma filters |
+| [#1780](https://github.com/wazuh/wazuh-indexer-plugins/issues/1780) | Add the action that reads the compiled queries stored for a rule by its Content Manager id and space, used by the Content Manager effective rule view |
 
 ### Changed
 
