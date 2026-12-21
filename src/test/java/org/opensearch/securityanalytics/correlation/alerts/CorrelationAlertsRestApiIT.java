@@ -47,6 +47,37 @@ import static org.opensearch.securityanalytics.TestHelpers.randomVpcFlowDoc;
 
 public class CorrelationAlertsRestApiIT extends SecurityAnalyticsRestTestCase {
 
+    /**
+     * A negative size or startIndex, or an invalid sortOrder, should return 400 with a reason that
+     * names the parameter the client sent. This endpoint already answered 400 to these values, but
+     * with the search's own reasons ("[from] ...", "No enum constant ..."); the size cases are
+     * controls whose reason does not change.
+     */
+    public void testGetCorrelationAlerts_invalidTableParams_badRequest() throws IOException {
+        String uri = SecurityAnalyticsPlugin.CORRELATIONS_ALERTS_BASE_URI;
+        assertGetBadRequest(
+                uri, Map.of("size", "-1"), "[size] parameter cannot be negative, found [-1]");
+        assertGetBadRequest(
+                uri, Map.of("startIndex", "-1"), "[startIndex] parameter cannot be negative, found [-1]");
+        assertGetBadRequest(
+                uri,
+                Map.of("sortOrder", "foo"),
+                "[sortOrder] parameter must be [asc] or [desc], found [foo]");
+        assertGetBadRequest(
+                uri, Map.of("size", "x"), "Failed to parse int parameter [size] with value [x]");
+    }
+
+    /** Zero paging values and any case of asc or desc should not be rejected. */
+    public void testGetCorrelationAlerts_validTableParams_ok() throws IOException {
+        for (Map<String, String> params :
+                List.of(Map.of("size", "0", "startIndex", "0"), Map.of("sortOrder", "DESC"))) {
+            Response response =
+                    makeRequest(
+                            client(), "GET", SecurityAnalyticsPlugin.CORRELATIONS_ALERTS_BASE_URI, params, null);
+            assertEquals("Status for " + params, RestStatus.OK, restStatus(response));
+        }
+    }
+
     // TODO: Disabled due to commented-out REST endpoints. Re-enable when endpoints are restored.
     @AwaitsFix(bugUrl = "")
     public void testGetCorrelationAlertsAPI() throws IOException, InterruptedException {
