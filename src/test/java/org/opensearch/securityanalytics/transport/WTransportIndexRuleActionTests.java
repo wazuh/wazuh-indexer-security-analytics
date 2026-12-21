@@ -20,10 +20,15 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.cluster.metadata.ComposableIndexTemplate;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.metadata.Template;
+import org.opensearch.common.compress.CompressedXContent;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
+import org.opensearch.securityanalytics.rules.objects.WCSFieldValidator;
 import org.opensearch.securityanalytics.util.RuleIndices;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
@@ -34,7 +39,9 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import com.wazuh.securityanalytics.action.WIndexRuleRequest;
@@ -68,6 +75,7 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
 
     @After
     public void tearDownThreadPool() {
+        WCSFieldValidator.reset();
         ThreadPool.terminate(this.threadPool, 10, TimeUnit.SECONDS);
     }
 
@@ -137,5 +145,33 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("Null value must be bound to a field"));
+    }
+
+    public void testComparisonOfKeywordFieldAnswersBadRequest() throws IOException {
+        WCSFieldValidator.initFromMetadata(
+                Metadata.builder()
+                        .put(
+                                "wazuh-events-v5-other-template",
+                                new ComposableIndexTemplate(
+                                        List.of("wazuh-events-v5-other*"),
+                                        new Template(
+                                                null,
+                                                new CompressedXContent(
+                                                        "{\"dynamic_templates\":[{\"wcs_event_code\":"
+                                                                + "{\"path_match\":\"event.code\","
+                                                                + "\"mapping\":{\"type\":\"keyword\"}}}]}"),
+                                                null),
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        new ComposableIndexTemplate.DataStreamTemplate()))
+                        .build());
+
+        OpenSearchException e =
+                this.failureWithDetection("  sel:\n" + "    event.code|lte: 900\n" + "  condition: sel\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("[event.code (keyword)]"));
     }
 }
