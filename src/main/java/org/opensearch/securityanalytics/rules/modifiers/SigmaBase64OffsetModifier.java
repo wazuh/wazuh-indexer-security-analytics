@@ -40,6 +40,10 @@ public class SigmaBase64OffsetModifier extends SigmaValueModifier {
             if (((SigmaString) val.getLeft()).containsSpecial()) {
                 throw new SigmaValueError("Base64 encoding of strings with wildcards is not allowed");
             }
+            // With fewer than two bytes, one of the three alternatives is empty.
+            if (((SigmaString) val.getLeft()).getBytes().length < 2) {
+                throw new SigmaValueError("Base64 offset encoding needs a value of at least two bytes");
+            }
 
             List<SigmaType> values = new ArrayList<>();
             for (int i = 0; i < 3; ++i) {
@@ -49,7 +53,7 @@ public class SigmaBase64OffsetModifier extends SigmaValueModifier {
                     valBytes = ArrayUtils.insert(0, valBytes, (byte) ' ');
                 }
                 String valB64Encode = Base64.getEncoder().encodeToString(valBytes);
-                valB64Encode = valB64Encode.substring(startOffsets.get(i), valB64Encode.length() + endOffsets.get((((SigmaString) val.getLeft()).length() + i) % 3));
+                valB64Encode = valB64Encode.substring(this.startOffsets.get(i), valB64Encode.length() + this.endOffsets.get((((SigmaString) val.getLeft()).getBytes().length + i) % 3));
                 values.add(new SigmaString(valB64Encode));
             }
 
