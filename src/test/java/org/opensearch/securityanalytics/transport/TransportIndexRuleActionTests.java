@@ -20,7 +20,6 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.action.support.WriteRequest;
-import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
@@ -96,7 +95,8 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
                         mock(TransportService.class),
                         mock(Client.class),
                         new ActionFilters(Collections.emptySet()),
-                        mock(ClusterService.class),
+                        WTransportIndexRuleActionTests.clusterService(
+                                WTransportIndexRuleActionTests.MAX_QUERY_LENGTH),
                         mock(DetectorIndices.class),
                         ruleIndices,
                         NamedXContentRegistry.EMPTY,
@@ -176,5 +176,17 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("Null value must be bound to a field"));
+    }
+
+    public void testQueryLongerThanADetectorStoresAnswersBadRequest() {
+        OpenSearchException e =
+                this.failureWithDetection(
+                        "  sel:\n"
+                                + "    event.action: "
+                                + "x".repeat(WTransportIndexRuleActionTests.MAX_QUERY_LENGTH)
+                                + "\n  condition: sel\n");
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("once a detector stores it, more than the 200 of"));
     }
 }
