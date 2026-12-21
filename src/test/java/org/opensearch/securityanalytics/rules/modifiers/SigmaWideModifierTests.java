@@ -54,4 +54,14 @@ public class SigmaWideModifierTests extends SigmaModifierTests {
         Assert.assertTrue(allBeforeEncoding.getValue().get(0) instanceof SigmaExpansion);
         Assert.assertTrue(allBeforeEncoding.getValueLinking().isLeft());
     }
+
+    public void testWideRefusesCharactersItCannotEncode() {
+        SigmaValueError e = Assert.assertThrows(SigmaValueError.class, () -> SigmaDetectionItem.fromMapping("field|wide|base64", Either.left("caf\u00e9")));
+        Assert.assertEquals("Modifier 'wide' cannot encode 'caf\u00e9': use ASCII text", e.getMessage());
+    }
+
+    public void testWideEncodesCharactersWhoseBytesReadBack() throws SigmaRegularExpressionError, SigmaValueError, SigmaModifierError {
+        SigmaDetectionItem item = SigmaDetectionItem.fromMapping("field|wide|base64", Either.left("\u0430"));
+        Assert.assertEquals("MAQ=", item.getValue().get(0).toString());
+    }
 }
