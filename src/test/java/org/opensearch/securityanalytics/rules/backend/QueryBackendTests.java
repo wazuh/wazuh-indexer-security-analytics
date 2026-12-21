@@ -521,6 +521,31 @@ public class QueryBackendTests extends OpenSearchTestCase {
                 queries.get(0).toString());
     }
 
+    public void testConvertCompareDecimalAndLong()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend queryBackend = this.testBackend();
+        List<Object> queries =
+                queryBackend.convertRule(
+                        SigmaRule.fromYaml(
+                                "            title: Test\n"
+                                        + "            id: 2f7b9c13-6e4a-4d81-a05c-9b3e8d1f4a67\n"
+                                        + "            status: test\n"
+                                        + "            level: critical\n"
+                                        + "            logsource:\n"
+                                        + "                category: test_category\n"
+                                        + "                product: test_product\n"
+                                        + "            detection:\n"
+                                        + "                sel:\n"
+                                        + "                    fieldA1|gte: 7.5\n"
+                                        + "                    fieldB1|gte: 5000000000\n"
+                                        + "                    fieldC1: 7.5\n"
+                                        + "                condition: sel",
+                                false));
+        Assert.assertEquals(
+                "(mappedA: [7.5 TO *]) AND (fieldB1: [5000000000 TO *]) AND (fieldC1: 7.5)",
+                queries.get(0).toString());
+    }
+
     public void testConvertCompareStr() throws IOException {
         OSQueryBackend queryBackend = testBackend();
         assertThrows(

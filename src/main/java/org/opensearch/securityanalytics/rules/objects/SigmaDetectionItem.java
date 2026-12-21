@@ -115,6 +115,9 @@ public class SigmaDetectionItem {
         List<SigmaType> sigmaTypes = new ArrayList<>();
         for (T v: values) {
             SigmaType sigmaType = SigmaTypeFacade.sigmaType(v);
+            if (v != null && sigmaType instanceof SigmaNull) {
+                throw new SigmaValueError("Detection item '" + key + "' has a value that is not a string, a 64-bit integer, a decimal number, a boolean or null");
+            }
             // throws an error if sigmaType is an empty string and the modifier is "contains" or "startswith" or "endswith"
             boolean invalidModifierWithEmptyString = modifierIds.contains("contains") || modifierIds.contains("startswith") || modifierIds.contains("endswith");
             if (sigmaType.getClass().equals(SigmaString.class) && v.toString().isEmpty() && invalidModifierWithEmptyString) {
