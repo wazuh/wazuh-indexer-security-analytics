@@ -66,7 +66,6 @@ public class SigmaDetectionItem {
     }
 
     private void applyModifiers() throws SigmaModifierError, SigmaValueError, SigmaRegularExpressionError {
-        SigmaWideModifier.checkFollowedByEncoding(this.modifiers);
         List<Class<? extends SigmaModifier>> appliedModifiers = new ArrayList<>();
 
         for (Class<? extends SigmaModifier> modifier: modifiers) {
@@ -85,6 +84,7 @@ public class SigmaDetectionItem {
             }
             appliedModifiers.add(modifier);
         }
+        SigmaWideModifier.checkFollowedByEncoding(this.modifiers);
     }
 
     public static <T> SigmaDetectionItem fromMapping(String key, Either<T, List<T>> val) throws SigmaModifierError, SigmaValueError, SigmaRegularExpressionError {

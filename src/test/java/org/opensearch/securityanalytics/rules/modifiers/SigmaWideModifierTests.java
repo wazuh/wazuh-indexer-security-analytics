@@ -6,6 +6,7 @@ package org.opensearch.securityanalytics.rules.modifiers;
 
 import org.opensearch.securityanalytics.rules.exceptions.SigmaModifierError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaRegularExpressionError;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaTypeError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
 import org.opensearch.securityanalytics.rules.objects.SigmaDetectionItem;
 import org.opensearch.securityanalytics.rules.types.SigmaExpansion;
@@ -63,5 +64,17 @@ public class SigmaWideModifierTests extends SigmaModifierTests {
     public void testWideEncodesCharactersWhoseBytesReadBack() throws SigmaRegularExpressionError, SigmaValueError, SigmaModifierError {
         SigmaDetectionItem item = SigmaDetectionItem.fromMapping("field|wide|base64", Either.left("\u0430"));
         Assert.assertEquals("MAQ=", item.getValue().get(0).toString());
+    }
+
+    public void testWideKeepsTheTypeErrorOfItsValue() {
+        for (Object value: List.of(true, 5)) {
+            SigmaTypeError e = Assert.assertThrows(String.valueOf(value), SigmaTypeError.class, () -> SigmaDetectionItem.fromMapping("field|wide", Either.left(value)));
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("SigmaWideModifier incompatible to value type"));
+        }
+    }
+
+    public void testWideCheckRunsAfterTheOtherModifiers() {
+        SigmaValueError e = Assert.assertThrows(SigmaValueError.class, () -> SigmaDetectionItem.fromMapping("field|base64offset|wide|contains", Either.left("a")));
+        Assert.assertEquals("Base64 offset encoding needs a value of at least two bytes", e.getMessage());
     }
 }
