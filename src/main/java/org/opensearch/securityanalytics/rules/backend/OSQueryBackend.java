@@ -28,7 +28,9 @@ import org.opensearch.securityanalytics.rules.condition.ConditionNOT;
 import org.opensearch.securityanalytics.rules.condition.ConditionOR;
 import org.opensearch.securityanalytics.rules.condition.ConditionValueExpression;
 import org.opensearch.securityanalytics.rules.condition.ConditionType;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaConditionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
+import org.opensearch.securityanalytics.rules.objects.SigmaRule;
 import org.opensearch.securityanalytics.rules.types.SigmaBool;
 import org.opensearch.securityanalytics.rules.types.SigmaCIDRExpression;
 import org.opensearch.securityanalytics.rules.types.SigmaCompareExpression;
@@ -93,7 +95,10 @@ public class OSQueryBackend extends QueryBackend {
 
     private String unboundReExpression;
 
-    /** Length of the longest regexp written into a query so far; see {@link #checkRegexLength}. */
+    /**
+     * Length of the longest regexp written into a query of the rule being converted; see {@link
+     * #checkRegexLength}.
+     */
     private int longestRegexLength = 0;
 
     private int valExpCount;
@@ -152,6 +157,16 @@ public class OSQueryBackend extends QueryBackend {
         this.aggCountQuery = "{\"%s\":{\"terms\":{\"field\":\"%s\"}}}";
         this.bucketTriggerQuery = "{\"buckets_path\":{\"%s\":\"%s\"},\"parent_bucket_path\":\"%s\",\"script\":{\"source\":\"params.%s %s %s\",\"lang\":\"painless\"}}";
         this.bucketTriggerScript = "params.%s %s %s";
+    }
+
+    /**
+     * Converts a rule, measuring its regexps from scratch, so that {@link #checkRegexLength} checks
+     * this rule alone when the backend converts several.
+     */
+    @Override
+    public List<Object> convertRule(SigmaRule rule) throws SigmaValueError, SigmaConditionError {
+        this.longestRegexLength = 0;
+        return super.convertRule(rule);
     }
 
     @Override
@@ -617,7 +632,7 @@ public class OSQueryBackend extends QueryBackend {
     }
 
     /**
-     * Refuses the rules this backend has converted when one of their regexps is too long to index.
+     * Refuses the rule this backend converted last when one of its regexps is too long to index.
      *
      * <p>{@link SigmaRegularExpression} limits a pattern as written to {@link
      * SigmaRegularExpression#MAX_REGEX_LENGTH} characters, but the regexp in the query is longer: a
@@ -631,8 +646,7 @@ public class OSQueryBackend extends QueryBackend {
      * <p>The conversion itself does not refuse the rule, so logtest and the bundled rule import, which
      * convert with this backend too, behave as before.
      *
-     * @throws SigmaValueError when a regexp converted since this backend was created is longer than
-     *     the limit.
+     * @throws SigmaValueError when a regexp of the rule converted last is longer than the limit.
      */
     public void checkRegexLength() throws SigmaValueError {
         if (this.longestRegexLength > SigmaRegularExpression.MAX_REGEX_LENGTH) {

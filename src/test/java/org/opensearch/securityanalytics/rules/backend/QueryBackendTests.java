@@ -1802,6 +1802,31 @@ public class QueryBackendTests extends OpenSearchTestCase {
                 SigmaRegularExpression.MAX_REGEX_LENGTH + 1, "fieldA1|re: '" + pattern + "'", "not sel");
     }
 
+    /**
+     * A backend that converts several rules checks each one on its own: once a rule is refused, the
+     * next one is accepted when its own regexps fit.
+     */
+    public void testRegexLengthIsCheckedPerRule()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend backend = testBackend();
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        backend.convertRule(
+                SigmaRule.fromYaml(
+                        ruleWith(
+                                "                sel:\n"
+                                        + "                    fieldA1|re: '"
+                                        + pattern
+                                        + "'\n",
+                                "sel"),
+                        false));
+        Assert.assertThrows(SigmaValueError.class, backend::checkRegexLength);
+        backend.convertRule(
+                SigmaRule.fromYaml(
+                        ruleWith("                sel:\n" + "                    fieldA1|re: 'b'\n", "sel"),
+                        false));
+        backend.checkRegexLength();
+    }
+
     /** Asserts that a one-selection rule is refused for a regexp of {@code length} characters. */
     private void assertRegexTooLong(int length, String selection, String condition) {
         SigmaValueError e =
