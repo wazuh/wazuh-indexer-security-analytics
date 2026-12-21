@@ -48,6 +48,48 @@ import static org.opensearch.securityanalytics.settings.SecurityAnalyticsSetting
 
 public class FindingIT extends SecurityAnalyticsRestTestCase {
 
+    /**
+     * A negative size or startIndex, or an invalid sortOrder, should return 400 before the detectors
+     * are looked up, instead of failing later in the search with 500.
+     */
+    public void testGetFindings_invalidTableParams_badRequest() throws IOException {
+        String uri = SecurityAnalyticsPlugin.FINDINGS_BASE_URI + "/_search";
+        assertGetBadRequest(
+                uri, Map.of("size", "-1"), "[size] parameter cannot be negative, found [-1]");
+        assertGetBadRequest(
+                uri,
+                Map.of("startIndex", "-1"),
+                "[startIndex] parameter cannot be negative, found [-1]");
+        assertGetBadRequest(
+                uri,
+                Map.of("sortOrder", "foo"),
+                "[sortOrder] parameter must be [asc] or [desc], found [foo]");
+        assertGetBadRequest(
+                uri, Map.of("size", "x"), "Failed to parse int parameter [size] with value [x]");
+    }
+
+    /** Zero paging values and any case of asc or desc should pass the parameter checks. */
+    public void testGetFindings_validTableParams_notRejected() {
+        for (Map<String, String> params :
+                List.of(Map.of("size", "0", "startIndex", "0"), Map.of("sortOrder", "DESC"))) {
+            ResponseException e =
+                    expectThrows(
+                            ResponseException.class,
+                            () ->
+                                    makeRequest(
+                                            client(),
+                                            "GET",
+                                            SecurityAnalyticsPlugin.FINDINGS_BASE_URI + "/_search",
+                                            params,
+                                            null));
+            // No detector exists in this cluster, so the request gets as far as the detector lookup.
+            assertEquals(
+                    "Status for " + params,
+                    HttpStatus.SC_NOT_FOUND,
+                    e.getResponse().getStatusLine().getStatusCode());
+        }
+    }
+
     // TODO: Disabled due to commented-out REST endpoints. Re-enable when endpoints are restored.
     @AwaitsFix(bugUrl = "")
     @SuppressWarnings("unchecked")

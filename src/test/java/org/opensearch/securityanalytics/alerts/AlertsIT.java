@@ -69,6 +69,50 @@ import static org.opensearch.securityanalytics.settings.SecurityAnalyticsSetting
 
 public class AlertsIT extends SecurityAnalyticsRestTestCase {
 
+    /**
+     * A negative size or startIndex, or an invalid sortOrder, should return 400 before the detectors
+     * are looked up, instead of failing later in the search with 500.
+     */
+    public void testGetAlerts_invalidTableParams_badRequest() throws IOException {
+        String uri = SecurityAnalyticsPlugin.ALERTS_BASE_URI;
+        assertGetBadRequest(
+                uri,
+                Map.of("detectorType", "windows", "size", "-1"),
+                "[size] parameter cannot be negative, found [-1]");
+        assertGetBadRequest(
+                uri,
+                Map.of("detectorType", "windows", "startIndex", "-1"),
+                "[startIndex] parameter cannot be negative, found [-1]");
+        assertGetBadRequest(
+                uri,
+                Map.of("detectorType", "windows", "sortOrder", "foo"),
+                "[sortOrder] parameter must be [asc] or [desc], found [foo]");
+        assertGetBadRequest(
+                uri,
+                Map.of("detectorType", "windows", "size", "x"),
+                "Failed to parse int parameter [size] with value [x]");
+    }
+
+    /** Zero paging values and any case of asc or desc should pass the parameter checks. */
+    public void testGetAlerts_validTableParams_notRejected() {
+        for (Map<String, String> params :
+                List.of(
+                        Map.of("detectorType", "windows", "size", "0", "startIndex", "0"),
+                        Map.of("detectorType", "windows", "sortOrder", "DESC"))) {
+            ResponseException e =
+                    expectThrows(
+                            ResponseException.class,
+                            () ->
+                                    makeRequest(
+                                            client(), "GET", SecurityAnalyticsPlugin.ALERTS_BASE_URI, params, null));
+            // No detector exists in this cluster, so the request gets as far as the detector lookup.
+            assertEquals(
+                    "Status for " + params,
+                    HttpStatus.SC_NOT_FOUND,
+                    e.getResponse().getStatusLine().getStatusCode());
+        }
+    }
+
     // TODO: Disabled due to commented-out REST endpoints. Re-enable when endpoints are restored.
     @AwaitsFix(bugUrl = "")
     @SuppressWarnings("unchecked")
@@ -593,7 +637,7 @@ public class AlertsIT extends SecurityAnalyticsRestTestCase {
             client().performRequest(post);
             fail();
         } catch (IOException e) {
-            assertTrue(e.getMessage().contains("Detector alert mapping is not valid"));
+            assertTrue(e.getMessage().contains("do not belong to detector"));
         }
     }
 
