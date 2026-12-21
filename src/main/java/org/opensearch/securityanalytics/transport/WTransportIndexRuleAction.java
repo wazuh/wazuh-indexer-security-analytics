@@ -27,6 +27,7 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
@@ -88,6 +89,7 @@ public class WTransportIndexRuleAction
     private static final Logger log = LogManager.getLogger(WTransportIndexRuleAction.class);
 
     private final Client client;
+    private final ClusterService clusterService;
     private final LogTypeService logTypeService;
     private final RuleIndices ruleIndices;
     private final ThreadPool threadPool;
@@ -99,6 +101,7 @@ public class WTransportIndexRuleAction
      * @param transportService the transport service for inter-node communication
      * @param client the OpenSearch client for executing internal actions
      * @param actionFilters filters to apply to the action execution
+     * @param clusterService source of the query limits a rule's queries must fit in
      * @param logTypeService service for managing log type configurations
      * @param ruleIndices utility for managing rule indices
      * @param xContentRegistry registry used to parse detector documents when rebuilding them
@@ -108,11 +111,13 @@ public class WTransportIndexRuleAction
             TransportService transportService,
             Client client,
             ActionFilters actionFilters,
+            ClusterService clusterService,
             LogTypeService logTypeService,
             RuleIndices ruleIndices,
             NamedXContentRegistry xContentRegistry) {
         super(WIndexRuleAction.NAME, transportService, actionFilters, WIndexRuleRequest::new);
         this.client = client;
+        this.clusterService = clusterService;
         this.threadPool = ruleIndices.getThreadPool();
         this.logTypeService = logTypeService;
         this.ruleIndices = ruleIndices;
@@ -226,6 +231,13 @@ public class WTransportIndexRuleAction
                 QueryBackend backend = new OSQueryBackend(Collections.emptyMap(), false);
                 List<Object> queries = backend.convertRule(parsedRule);
                 Set<String> queryFieldNames = backend.getQueryFields().keySet();
+                // A query a detector cannot store would leave the rule out of every detector that
+                // uses it, with only an error in the log: refused here, as rule/validate does.
+                WTransportValidateRuleAction.requireAllFit(
+                        queries,
+                        queryFieldNames,
+                        WTransportValidateRuleAction.queryLimits(
+                                WTransportIndexRuleAction.this.clusterService));
 
                 // Build identity mappings (field -> field) from discovered fields
                 Map<String, String> fieldMappings = new HashMap<>();
@@ -263,6 +275,8 @@ public class WTransportIndexRuleAction
                 CompositeSigmaErrors errors = new CompositeSigmaErrors();
                 errors.addError(e);
                 this.onFailures(errors);
+            } catch (SecurityAnalyticsException e) {
+                this.onFailures(e);
             } catch (IOException e) {
                 this.onFailures(
                         new SigmaError(

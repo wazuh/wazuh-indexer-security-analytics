@@ -120,7 +120,7 @@ public class WTransportValidateRuleAction
     @Override
     protected void doExecute(
             Task task, WValidateRuleRequest request, ActionListener<WValidateRuleResponse> listener) {
-        QueryLimits limits = this.queryLimits();
+        QueryLimits limits = queryLimits(this.clusterService);
         if (!request.isCustom()) {
             this.respond(request.getRule(), Collections.emptyMap(), false, limits, listener);
             return;
@@ -140,11 +140,16 @@ public class WTransportValidateRuleAction
         }
     }
 
-    /** Reads the query limits from the cluster settings, and the longest events data stream name. */
-    private QueryLimits queryLimits() {
-        ClusterSettings settings = this.clusterService.getClusterSettings();
+    /**
+     * Reads the query limits from the cluster settings, and the longest events data stream name.
+     *
+     * @param clusterService source of the settings and of the events index templates
+     * @return the limits a compiled query must fit in
+     */
+    static QueryLimits queryLimits(ClusterService clusterService) {
+        ClusterSettings settings = clusterService.getClusterSettings();
         int longestIndex =
-                this.clusterService.state().metadata().templatesV2().keySet().stream()
+                clusterService.state().metadata().templatesV2().keySet().stream()
                         .filter(name -> name.startsWith(IndexUtils.WCS_EVENTS_INDEX_PREFIX + "-"))
                         .filter(name -> name.endsWith(EVENTS_TEMPLATE_SUFFIX))
                         .mapToInt(name -> name.length() - EVENTS_TEMPLATE_SUFFIX.length())
@@ -210,6 +215,22 @@ public class WTransportValidateRuleAction
             compiled.add(text);
         }
         return compiled;
+    }
+
+    /**
+     * Checks that every compiled query of a rule fits in a detector's query index. The rule write
+     * actions run it before storing a rule: a rule whose query does not fit would be stored, and
+     * every detector that uses it would leave it out with only an error in the log.
+     *
+     * @param queries the compiled queries
+     * @param fields the fields the queries use
+     * @param limits the limits a compiled query must fit in
+     * @throws SecurityAnalyticsException with status 400 if a query is too long
+     */
+    static void requireAllFit(List<Object> queries, Set<String> fields, QueryLimits limits) {
+        for (Object query : queries) {
+            requireFits(query.toString(), fields, limits);
+        }
     }
 
     /**

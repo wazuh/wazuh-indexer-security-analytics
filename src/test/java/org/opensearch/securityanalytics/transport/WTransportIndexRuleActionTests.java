@@ -20,9 +20,14 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.settings.ClusterSettings;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.rest.RestRequest;
+import org.opensearch.search.SearchService;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
 import org.opensearch.securityanalytics.util.RuleIndices;
 import org.opensearch.test.OpenSearchTestCase;
@@ -35,20 +40,46 @@ import org.junit.Assert;
 import org.junit.Before;
 
 import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import com.wazuh.securityanalytics.action.WIndexRuleRequest;
 import com.wazuh.securityanalytics.action.WIndexRuleResponse;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** A rule refused for its content answers a bad request, never an internal server error. */
 public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
 
+    /** search.query.max_query_string_length of the cluster the tests run against. */
+    static final int MAX_QUERY_LENGTH = 200;
+
     private ThreadPool threadPool;
 
+    private Client client;
+
     private WTransportIndexRuleAction action;
+
+    /**
+     * A cluster with the given {@code search.query.max_query_string_length} and no events index
+     * template.
+     */
+    static ClusterService clusterService(int maxQueryLength) {
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.getClusterSettings())
+                .thenReturn(
+                        new ClusterSettings(
+                                Settings.builder()
+                                        .put(SearchService.SEARCH_MAX_QUERY_STRING_LENGTH.getKey(), maxQueryLength)
+                                        .build(),
+                                Set.of(
+                                        SearchService.SEARCH_MAX_QUERY_STRING_LENGTH,
+                                        SearchService.SEARCH_MAX_QUERY_STRING_LENGTH_MONITOR_ONLY)));
+        when(clusterService.state()).thenReturn(ClusterState.EMPTY_STATE);
+        return clusterService;
+    }
 
     @Before
     public void setUpAction() {
@@ -56,11 +87,13 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         RuleIndices ruleIndices = mock(RuleIndices.class);
         when(ruleIndices.getThreadPool()).thenReturn(this.threadPool);
         when(ruleIndices.ruleIndexExists(true)).thenReturn(true);
+        this.client = mock(Client.class);
         this.action =
                 new WTransportIndexRuleAction(
                         mock(TransportService.class),
-                        mock(Client.class),
+                        this.client,
                         new ActionFilters(Collections.emptySet()),
+                        clusterService(MAX_QUERY_LENGTH),
                         mock(LogTypeService.class),
                         ruleIndices,
                         NamedXContentRegistry.EMPTY);
@@ -137,5 +170,19 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("Null value must be bound to a field"));
+    }
+
+    public void testQueryLongerThanADetectorStoresAnswersBadRequest() {
+        // A Sigma filter with many values can make a rule this long: a detector would drop it.
+        OpenSearchException e =
+                this.failureWithDetection(
+                        "  sel:\n"
+                                + "    event.action: "
+                                + "x".repeat(MAX_QUERY_LENGTH)
+                                + "\n  condition: sel\n");
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("once a detector stores it, more than the 200 of"));
+        verifyNoInteractions(this.client);
     }
 }

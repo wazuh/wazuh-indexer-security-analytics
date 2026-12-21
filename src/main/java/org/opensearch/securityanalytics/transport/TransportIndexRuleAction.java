@@ -268,6 +268,13 @@ public class TransportIndexRuleAction
                                 }
                                 List<Object> queries = backend.convertRule(parsedRule);
                                 Set<String> queryFieldNames = backend.getQueryFields().keySet();
+                                // A query a detector cannot store would leave the rule out of every
+                                // detector that uses it, with only an error in the log.
+                                WTransportValidateRuleAction.requireAllFit(
+                                        queries,
+                                        queryFieldNames,
+                                        WTransportValidateRuleAction.queryLimits(
+                                                TransportIndexRuleAction.this.clusterService));
                                 Rule ruleDoc =
                                         new Rule(
                                                 ruleId,
@@ -286,6 +293,8 @@ public class TransportIndexRuleAction
                                 CompositeSigmaErrors errors = new CompositeSigmaErrors();
                                 errors.addError(e);
                                 AsyncIndexRulesAction.this.onFailures(errors);
+                            } catch (SecurityAnalyticsException e) {
+                                AsyncIndexRulesAction.this.onFailures(e);
                             } catch (IOException | CompositeSigmaErrors e) {
                                 AsyncIndexRulesAction.this.onFailures(e);
                             }
