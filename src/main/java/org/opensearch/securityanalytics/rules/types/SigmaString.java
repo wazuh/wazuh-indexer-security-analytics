@@ -159,8 +159,23 @@ public class SigmaString implements SigmaType {
         return false;
     }
 
+    /**
+     * Returns the bytes of the value as written. Unlike {@link #toString()}, a space stays a space:
+     * the {@code _ws_} placeholder belongs to the query text, not to the value that the Base64
+     * modifiers encode.
+     *
+     * @return the bytes of the value in the default charset.
+     */
     public byte[] getBytes() {
-        return this.toString().getBytes(Charset.defaultCharset());
+        StringBuilder sb = new StringBuilder();
+        for (AnyOneOf<String, Character, Placeholder> sOptElem : this.sOpt) {
+            if (sOptElem.isLeft()) {
+                sb.append(sOptElem.getLeft());
+            } else if (sOptElem.isMiddle()) {
+                sb.append(sOptElem.getMiddle());
+            }
+        }
+        return sb.toString().getBytes(Charset.defaultCharset());
     }
 
     public boolean containsSpecial() {

@@ -470,6 +470,29 @@ public class QueryBackendTests extends OpenSearchTestCase {
                 queries.get(0).toString());
     }
 
+    public void testConvertValueBase64WithSpace()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend queryBackend = this.testBackend();
+        List<Object> queries =
+                queryBackend.convertRule(
+                        SigmaRule.fromYaml(
+                                "            title: Test\n"
+                                        + "            id: 8d41f0c7-2b6e-4a93-b5d8-3e7c1a9f6024\n"
+                                        + "            status: test\n"
+                                        + "            level: critical\n"
+                                        + "            logsource:\n"
+                                        + "                category: test_category\n"
+                                        + "                product: test_product\n"
+                                        + "            detection:\n"
+                                        + "                sel:\n"
+                                        + "                    fieldA1|wide|base64offset|contains: 'ping -n'\n"
+                                        + "                condition: sel",
+                                false));
+        Assert.assertEquals(
+                "(mappedA: *cABpAG4AZwAgAC0Abg*) OR (mappedA: *AAaQBuAGcAIAAtAG4A*) OR (mappedA: *wAGkAbgBnACAALQBuA*)",
+                queries.get(0).toString());
+    }
+
     public void testConvertCompare() throws IOException, SigmaError, CompositeSigmaErrors {
         OSQueryBackend queryBackend = testBackend();
         List<Object> queries =
