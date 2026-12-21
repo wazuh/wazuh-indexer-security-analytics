@@ -415,6 +415,26 @@ public class SecurityAnalyticsRestTestCase extends OpenSearchRestTestCase {
         return client.performRequest(request);
     }
 
+    /**
+     * Sends a GET with the given params and asserts that it is answered 400 {@code
+     * illegal_argument_exception} with the given reason.
+     */
+    @SuppressWarnings("unchecked")
+    protected void assertGetBadRequest(
+            String endpoint, Map<String, String> params, String expectedReason) throws IOException {
+        ResponseException e =
+                expectThrows(
+                        ResponseException.class, () -> makeRequest(client(), "GET", endpoint, params, null));
+        assertEquals(
+                "Status for " + params,
+                RestStatus.BAD_REQUEST.getStatus(),
+                e.getResponse().getStatusLine().getStatusCode());
+        Map<String, Object> error = (Map<String, Object>) entityAsMap(e.getResponse()).get("error");
+        Map<String, Object> rootCause = ((List<Map<String, Object>>) error.get("root_cause")).get(0);
+        assertEquals("Type for " + params, "illegal_argument_exception", rootCause.get("type"));
+        assertEquals("Reason for " + params, expectedReason, rootCause.get("reason"));
+    }
+
     protected Settings getCorrelationDefaultIndexSettings() {
         return Settings.builder()
                 .put("number_of_shards", 1)
