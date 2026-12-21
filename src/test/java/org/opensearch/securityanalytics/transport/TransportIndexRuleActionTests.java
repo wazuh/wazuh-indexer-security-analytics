@@ -70,6 +70,25 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
 
     private TransportIndexRuleAction action;
 
+    /**
+     * A client that fails at once every call made with a listener. A rule refused for its content
+     * never reaches it; a rule accepted by mistake then fails the test straight away, instead of
+     * waiting for a response that never comes.
+     */
+    private static Client failingClient() {
+        return mock(
+                Client.class,
+                invocation -> {
+                    for (Object argument : invocation.getArguments()) {
+                        if (argument instanceof ActionListener) {
+                            ((ActionListener<?>) argument)
+                                    .onFailure(new IllegalStateException("reached the client"));
+                        }
+                    }
+                    return null;
+                });
+    }
+
     @Before
     public void setUpAction() {
         this.threadPool = new TestThreadPool(this.getTestName());
@@ -101,7 +120,7 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
         this.action =
                 new TransportIndexRuleAction(
                         mock(TransportService.class),
-                        mock(Client.class),
+                        failingClient(),
                         new ActionFilters(Collections.emptySet()),
                         mock(ClusterService.class),
                         mock(DetectorIndices.class),
@@ -184,6 +203,34 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("Null value must be bound to a field"));
+    }
+
+    public void testSelectorMatchingNoDetectionAnswersBadRequest() {
+        // Only the conversion finds this one: the rule itself reads without errors.
+        for (String condition : List.of("1 of other*", "sel and not 1 of other*")) {
+            OpenSearchException e = this.failure(condition);
+
+            Assert.assertEquals(condition, RestStatus.BAD_REQUEST, e.status());
+            Assert.assertTrue(
+                    e.getMessage(),
+                    e.getMessage().contains("Selector '1 of other*' doesn't match any detection"));
+        }
+    }
+
+    public void testSelectorMatchingNoDetectionInALaterConditionAnswersBadRequest() {
+        // Every condition of the list is converted, not only the first one.
+        OpenSearchException e =
+                this.failureWithDetection(
+                        "  sel:\n"
+                                + "    event.action: login\n"
+                                + "  condition:\n"
+                                + "    - sel\n"
+                                + "    - '1 of other*'\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(),
+                e.getMessage().contains("Selector '1 of other*' doesn't match any detection"));
     }
 
     public void testComparisonOfKeywordFieldAnswersBadRequest() throws IOException {
