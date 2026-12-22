@@ -295,11 +295,15 @@ public class SecurityAnalyticsSettings {
      * events indices are made read-only so no new events (and therefore no new findings) are
      * ingested, letting the backlog drain; when it falls back to {@link
      * #EVENTS_BACKPRESSURE_LOW_WATERMARK_PERCENT}, the block is lifted.
+     *
+     * <p>Off by default. The backlog is bounded whether the block is on or off: a finding that
+     * arrives with the backlog full is still enriched and stored, and skips correlation. The block
+     * does not bound the backlog; it refuses event writes so that fewer findings arrive.
      */
     public static final Setting<Boolean> EVENTS_BACKPRESSURE_ENABLED =
             Setting.boolSetting(
                     "plugins.security_analytics.correlation.events_backpressure.enabled",
-                    true,
+                    false,
                     Setting.Property.NodeScope,
                     Setting.Property.Dynamic);
 

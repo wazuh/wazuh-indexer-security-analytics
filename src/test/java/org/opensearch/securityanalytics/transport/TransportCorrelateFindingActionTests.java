@@ -370,6 +370,32 @@ public class TransportCorrelateFindingActionTests extends OpenSearchTestCase {
     }
 
     /**
+     * Without a value for the events write block switch, a full backlog leaves the events indices
+     * writable: no settings update is sent to the cluster.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDefaultSettings_fullBacklogLeavesEventsWritable() throws Exception {
+        DetectorLookupCache cache = new DetectorLookupCache(TimeValue.timeValueMinutes(5));
+        cache.put("monitor-1", TestHelpers.randomDetector(List.of()));
+        TestSetup s =
+                buildTestSetup(
+                        Settings.builder()
+                                .put(SecurityAnalyticsSettings.CORRELATION_MAX_IN_FLIGHT_FINDINGS.getKey(), 1)
+                                .put(SecurityAnalyticsSettings.CORRELATION_MAX_PENDING_FINDINGS.getKey(), 1)
+                                .build(),
+                        cache);
+        when(s.detectorIndices.detectorIndexExists()).thenReturn(true);
+
+        for (int i = 0; i < 10; i++) {
+            buildAsyncAction(s, "finding-" + i, mock(ActionListener.class)).start();
+        }
+
+        assertEquals(
+                "the first finding holds the only slot", 0, correlationPermits(s).availablePermits());
+        verify(s.client, never()).admin();
+    }
+
+    /**
      * With a cold detector cache, the findings of one monitor that arrive together share a single
      * lookup against the detectors index instead of one search each, and all of them are enriched
      * once it answers.
