@@ -447,6 +447,52 @@ public class QueryBackendTests extends OpenSearchTestCase {
         Assert.assertEquals("mappedA: \"192.168.0.0/14\"", queries.get(0).toString());
     }
 
+    public void testConvertValueWideBase64Offset()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend queryBackend = this.testBackend();
+        List<Object> queries =
+                queryBackend.convertRule(
+                        SigmaRule.fromYaml(
+                                "            title: Test\n"
+                                        + "            id: 6c2e9a41-3f7d-4b58-9e1c-0a8d5f2b7c34\n"
+                                        + "            status: test\n"
+                                        + "            level: critical\n"
+                                        + "            logsource:\n"
+                                        + "                category: test_category\n"
+                                        + "                product: test_product\n"
+                                        + "            detection:\n"
+                                        + "                sel:\n"
+                                        + "                    fieldA1|wide|base64offset|contains: ping\n"
+                                        + "                condition: sel",
+                                false));
+        Assert.assertEquals(
+                "(mappedA: *cABpAG4AZw*) OR (mappedA: *AAaQBuAGcA*) OR (mappedA: *wAGkAbgBnA*)",
+                queries.get(0).toString());
+    }
+
+    public void testConvertValueBase64WithSpace()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend queryBackend = this.testBackend();
+        List<Object> queries =
+                queryBackend.convertRule(
+                        SigmaRule.fromYaml(
+                                "            title: Test\n"
+                                        + "            id: 8d41f0c7-2b6e-4a93-b5d8-3e7c1a9f6024\n"
+                                        + "            status: test\n"
+                                        + "            level: critical\n"
+                                        + "            logsource:\n"
+                                        + "                category: test_category\n"
+                                        + "                product: test_product\n"
+                                        + "            detection:\n"
+                                        + "                sel:\n"
+                                        + "                    fieldA1|wide|base64offset|contains: 'ping -n'\n"
+                                        + "                condition: sel",
+                                false));
+        Assert.assertEquals(
+                "(mappedA: *cABpAG4AZwAgAC0Abg*) OR (mappedA: *AAaQBuAGcAIAAtAG4A*) OR (mappedA: *wAGkAbgBnACAALQBuA*)",
+                queries.get(0).toString());
+    }
+
     public void testConvertCompare() throws IOException, SigmaError, CompositeSigmaErrors {
         OSQueryBackend queryBackend = testBackend();
         List<Object> queries =
@@ -472,6 +518,31 @@ public class QueryBackendTests extends OpenSearchTestCase {
                                 false));
         Assert.assertEquals(
                 "(fieldA: {* TO 123}) AND (mappedB: [* TO 123]) AND (fieldC: {123 TO *}) AND (fieldD: [123 TO *])",
+                queries.get(0).toString());
+    }
+
+    public void testConvertCompareDecimalAndLong()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend queryBackend = this.testBackend();
+        List<Object> queries =
+                queryBackend.convertRule(
+                        SigmaRule.fromYaml(
+                                "            title: Test\n"
+                                        + "            id: 2f7b9c13-6e4a-4d81-a05c-9b3e8d1f4a67\n"
+                                        + "            status: test\n"
+                                        + "            level: critical\n"
+                                        + "            logsource:\n"
+                                        + "                category: test_category\n"
+                                        + "                product: test_product\n"
+                                        + "            detection:\n"
+                                        + "                sel:\n"
+                                        + "                    fieldA1|gte: 7.5\n"
+                                        + "                    fieldB1|gte: 5000000000\n"
+                                        + "                    fieldC1: 7.5\n"
+                                        + "                condition: sel",
+                                false));
+        Assert.assertEquals(
+                "(mappedA: [7.5 TO *]) AND (fieldB1: [5000000000 TO *]) AND (fieldC1: 7.5)",
                 queries.get(0).toString());
     }
 

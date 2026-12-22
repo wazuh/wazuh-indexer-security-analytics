@@ -80,6 +80,9 @@ public class SigmaDetection {
                     SigmaDetectionItem item =
                     SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.right(((List<Object>) val)));
                     detectionItems.add(Either.left(item));
+                } else {
+                    detectionItems.add(Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(),
+                            Either.left(val))));
                 }
             }
             return new SigmaDetection(detectionItems, null);
