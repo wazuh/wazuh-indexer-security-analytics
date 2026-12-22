@@ -13,10 +13,16 @@ import org.opensearch.securityanalytics.rules.exceptions.SigmaConditionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaModifierError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaRegularExpressionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaBase64OffsetModifier;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaCIDRModifier;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaCompareModifier;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaExistsModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaListModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaModifier;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaModifierFacade;
 import org.opensearch.securityanalytics.rules.modifiers.SigmaValueModifier;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaWideModifier;
+import org.opensearch.securityanalytics.rules.modifiers.SigmaWindowsDashModifier;
 import org.opensearch.securityanalytics.rules.types.SigmaNull;
 import org.opensearch.securityanalytics.rules.types.SigmaString;
 import org.opensearch.securityanalytics.rules.types.SigmaType;
@@ -78,6 +84,7 @@ public class SigmaDetectionItem {
             }
             appliedModifiers.add(modifier);
         }
+        SigmaWideModifier.checkFollowedByEncoding(this.modifiers);
     }
 
     public static <T> SigmaDetectionItem fromMapping(String key, Either<T, List<T>> val) throws SigmaModifierError, SigmaValueError, SigmaRegularExpressionError {
@@ -99,6 +106,9 @@ public class SigmaDetectionItem {
             } else {
                 throw new SigmaModifierError("Unknown modifier " + modId);
             }
+            if (field == null && SigmaDetectionItem.needsField(modifier)) {
+                throw new SigmaModifierError("Modifier '" + modId + "' needs a field name, it cannot be used in a keyword detection");
+            }
         }
 
         List<T> values = new ArrayList<>();
@@ -113,6 +123,9 @@ public class SigmaDetectionItem {
         List<SigmaType> sigmaTypes = new ArrayList<>();
         for (T v: values) {
             SigmaType sigmaType = SigmaTypeFacade.sigmaType(v);
+            if (v != null && sigmaType instanceof SigmaNull) {
+                throw new SigmaValueError("Detection item '" + key + "' has a value that is not a string, a 64-bit integer, a decimal number, a boolean or null");
+            }
             // throws an error if sigmaType is an empty string and the modifier is "contains" or "startswith" or "endswith"
             boolean invalidModifierWithEmptyString = modifierIds.contains("contains") || modifierIds.contains("startswith") || modifierIds.contains("endswith");
             if (sigmaType.getClass().equals(SigmaString.class) && v.toString().isEmpty() && invalidModifierWithEmptyString) {
@@ -123,6 +136,13 @@ public class SigmaDetectionItem {
         }
 
         return new SigmaDetectionItem(field, modifiers, sigmaTypes, null, null, true);
+    }
+
+    // The query backend can compare the values that these modifiers build only with a field.
+    private static boolean needsField(Class<? extends SigmaModifier> modifier) {
+        return SigmaCIDRModifier.class.equals(modifier) || SigmaExistsModifier.class.equals(modifier)
+                || SigmaCompareModifier.class.isAssignableFrom(modifier) || SigmaWindowsDashModifier.class.equals(modifier)
+                || SigmaBase64OffsetModifier.class.equals(modifier);
     }
 
     public static <T> SigmaDetectionItem fromValue(Either<T, List<T>> val) throws SigmaModifierError, SigmaValueError, SigmaRegularExpressionError {

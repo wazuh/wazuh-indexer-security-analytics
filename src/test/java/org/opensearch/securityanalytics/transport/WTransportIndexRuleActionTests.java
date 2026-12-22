@@ -20,10 +20,16 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.cluster.metadata.ComposableIndexTemplate;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.metadata.Template;
+import org.opensearch.common.compress.CompressedXContent;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
+import org.opensearch.securityanalytics.rules.objects.WCSFieldValidator;
 import org.opensearch.securityanalytics.util.RuleIndices;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
@@ -34,8 +40,10 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -53,6 +61,25 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
 
     private WTransportIndexRuleAction action;
 
+    /**
+     * A client that fails at once every call made with a listener. A rule refused for its content
+     * never reaches it; a rule accepted by mistake then fails the test straight away, instead of
+     * waiting for a response that never comes.
+     */
+    private static Client failingClient() {
+        return mock(
+                Client.class,
+                invocation -> {
+                    for (Object argument : invocation.getArguments()) {
+                        if (argument instanceof ActionListener) {
+                            ((ActionListener<?>) argument)
+                                    .onFailure(new IllegalStateException("reached the client"));
+                        }
+                    }
+                    return null;
+                });
+    }
+
     @Before
     public void setUpAction() {
         this.threadPool = new TestThreadPool(this.getTestName());
@@ -62,7 +89,7 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         this.action =
                 new WTransportIndexRuleAction(
                         mock(TransportService.class),
-                        mock(Client.class),
+                        failingClient(),
                         new ActionFilters(Collections.emptySet()),
                         mock(LogTypeService.class),
                         ruleIndices,
@@ -71,6 +98,7 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
 
     @After
     public void tearDownThreadPool() {
+        WCSFieldValidator.reset();
         ThreadPool.terminate(this.threadPool, 10, TimeUnit.SECONDS);
     }
 
@@ -117,6 +145,28 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
                 e.getMessage(), e.getMessage().contains("Sigma condition 'sel and not' is not valid"));
     }
 
+    public void testWideWithoutEncodingAnswersBadRequest() {
+        OpenSearchException e =
+                this.failureWithDetection("  sel:\n" + "    event.action|wide: x\n" + "  condition: sel\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(),
+                e.getMessage().contains("Modifier 'wide' must be followed by 'base64' or 'base64offset'"));
+    }
+
+    public void testKeywordModifierAnswersBadRequest() {
+        OpenSearchException e =
+                this.failureWithDetection("  sel:\n" + "    '|cidr': 10.0.0.0/8\n" + "  condition: sel\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(),
+                e.getMessage()
+                        .contains(
+                                "Modifier 'cidr' needs a field name, it cannot be used in a keyword detection"));
+    }
+
     public void testUndefinedDetectionAnswersBadRequest() {
         // Only the conversion finds this one: the rule itself reads without errors.
         OpenSearchException e = this.failure("sel and missing");
@@ -143,6 +193,62 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("Null value must be bound to a field"));
+    }
+
+    public void testSelectorMatchingNoDetectionAnswersBadRequest() {
+        // Only the conversion finds this one: the rule itself reads without errors.
+        for (String condition : List.of("1 of other*", "sel and not 1 of other*")) {
+            OpenSearchException e = this.failure(condition);
+
+            Assert.assertEquals(condition, RestStatus.BAD_REQUEST, e.status());
+            Assert.assertTrue(
+                    e.getMessage(),
+                    e.getMessage().contains("Selector '1 of other*' doesn't match any detection"));
+        }
+    }
+
+    public void testSelectorMatchingNoDetectionInALaterConditionAnswersBadRequest() {
+        // Every condition of the list is converted, not only the first one.
+        OpenSearchException e =
+                this.failureWithDetection(
+                        "  sel:\n"
+                                + "    event.action: login\n"
+                                + "  condition:\n"
+                                + "    - sel\n"
+                                + "    - '1 of other*'\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(),
+                e.getMessage().contains("Selector '1 of other*' doesn't match any detection"));
+    }
+
+    public void testComparisonOfKeywordFieldAnswersBadRequest() throws IOException {
+        WCSFieldValidator.initFromMetadata(
+                Metadata.builder()
+                        .put(
+                                "wazuh-events-v5-other-template",
+                                new ComposableIndexTemplate(
+                                        List.of("wazuh-events-v5-other*"),
+                                        new Template(
+                                                null,
+                                                new CompressedXContent(
+                                                        "{\"dynamic_templates\":[{\"wcs_event_code\":"
+                                                                + "{\"path_match\":\"event.code\","
+                                                                + "\"mapping\":{\"type\":\"keyword\"}}}]}"),
+                                                null),
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        new ComposableIndexTemplate.DataStreamTemplate()))
+                        .build());
+
+        OpenSearchException e =
+                this.failureWithDetection("  sel:\n" + "    event.code|lte: 900\n" + "  condition: sel\n");
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("[event.code (keyword)]"));
     }
 
     /**
