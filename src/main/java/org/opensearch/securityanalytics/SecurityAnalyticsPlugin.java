@@ -153,6 +153,7 @@ import org.opensearch.securityanalytics.util.CorrelationRuleIndices;
 import org.opensearch.securityanalytics.util.CustomLogTypeIndices;
 import org.opensearch.securityanalytics.util.DetectorIndices;
 import org.opensearch.securityanalytics.util.RuleIndices;
+import org.opensearch.securityanalytics.util.RuleQueryUpgrade;
 import org.opensearch.securityanalytics.util.RuleTopicIndices;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
@@ -321,6 +322,12 @@ public class SecurityAnalyticsPlugin extends Plugin
                         clusterService,
                         threadPool,
                         indexNameExpressionResolver);
+
+        // Bring the user's rules and detectors up to date with this version's rule compiler and
+        // query index analysis, without user action after an upgrade.
+        clusterService.addListener(
+                new RuleQueryUpgrade(
+                        client, clusterService, threadPool, this.logTypeService, xContentRegistry));
 
         // Keep the WCS field validator in line with the events index template
         clusterService.addListener(

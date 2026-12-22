@@ -276,6 +276,16 @@ public class SigmaCondition {
     }
 
     /**
+     * Tells whether the condition aggregates ({@code selection | count() > 5}), without building its
+     * items.
+     *
+     * @return true when the condition has an aggregation.
+     */
+    public boolean hasAggregation() {
+        return !this.aggregation.isEmpty();
+    }
+
+    /**
      * Builds the condition items and the aggregation from the trees the constructor parsed. Each call
      * builds new items, so it can be called any number of times.
      *

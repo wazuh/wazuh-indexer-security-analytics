@@ -44,10 +44,59 @@ public class SigmaRegularExpression implements SigmaType {
 
     private String regexp;
 
+    /**
+     * Whether the pattern matches whatever the case of the value, as the Sigma {@code i} flag asks.
+     */
+    private boolean ignoreCase;
+
     public SigmaRegularExpression(String regexp) throws SigmaRegularExpressionError {
         validateSize(regexp);
+        SigmaRegularExpression.validateNoInlineGroup(regexp);
         this.regexp = regexp.replace(" ", "_ws_");
         this.compile();
+    }
+
+    /**
+     * Rejects a pattern that opens a group with {@code (?}: inline flags such as {@code (?i)},
+     * non-capturing groups and look-arounds.
+     *
+     * <p>Lucene's regular expressions have none of them and read the characters literally, so such a
+     * pattern would be accepted and then never match. Case-insensitive matching is asked for with the
+     * {@code i} modifier ({@code |re|i}) instead.
+     *
+     * @param regexp the pattern as written in the rule.
+     * @throws SigmaRegularExpressionError naming the group when the pattern has one.
+     */
+    static void validateNoInlineGroup(String regexp) throws SigmaRegularExpressionError {
+        boolean inClass = false;
+        for (int i = 0; i < regexp.length(); i++) {
+            char c = regexp.charAt(i);
+            if (c == '\\') {
+                i++;
+            } else if (inClass) {
+                inClass = c != ']';
+            } else if (c == '[') {
+                inClass = true;
+            } else if (c == '(' && i + 1 < regexp.length() && regexp.charAt(i + 1) == '?') {
+                // Name the group by its opening, up to the end of its flags or its first colon.
+                int end = i + 2;
+                while (end < regexp.length()
+                        && end < i + 8
+                        && regexp.charAt(end) != ')'
+                        && regexp.charAt(end) != ':') {
+                    end++;
+                }
+                String group = regexp.substring(i, Math.min(end + 1, regexp.length()));
+                throw new SigmaRegularExpressionError(
+                        String.format(
+                                Locale.ROOT,
+                                "Regular expression '%s' opens the group '%s', which the backend does not support "
+                                        + "and would match literally. Use a plain group '(...)', and the 'i' modifier "
+                                        + "('|re|i') to ignore case",
+                                regexp,
+                                group));
+            }
+        }
     }
 
     /**
@@ -121,6 +170,24 @@ public class SigmaRegularExpression implements SigmaType {
 
     public void setRegexp(String regexp) {
         this.regexp = regexp;
+    }
+
+    /**
+     * Tells whether the pattern matches whatever the case of the value.
+     *
+     * @return true when the Sigma {@code i} flag applies to the pattern.
+     */
+    public boolean isIgnoreCase() {
+        return this.ignoreCase;
+    }
+
+    /**
+     * Sets whether the pattern matches whatever the case of the value.
+     *
+     * @param ignoreCase true to ignore case, as the Sigma {@code i} flag asks.
+     */
+    public void setIgnoreCase(boolean ignoreCase) {
+        this.ignoreCase = ignoreCase;
     }
 
     @Override

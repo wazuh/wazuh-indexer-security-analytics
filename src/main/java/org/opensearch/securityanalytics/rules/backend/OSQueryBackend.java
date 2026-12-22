@@ -20,6 +20,7 @@ import org.opensearch.commons.alerting.aggregation.bucketselectorext.BucketSelec
 import org.opensearch.script.Script;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.securityanalytics.config.monitors.DetectorMonitorConfig;
 import org.opensearch.securityanalytics.rules.aggregation.AggregationItem;
 import org.opensearch.securityanalytics.rules.condition.ConditionAND;
 import org.opensearch.securityanalytics.rules.condition.ConditionFieldEqualsValueExpression;
@@ -28,7 +29,10 @@ import org.opensearch.securityanalytics.rules.condition.ConditionNOT;
 import org.opensearch.securityanalytics.rules.condition.ConditionOR;
 import org.opensearch.securityanalytics.rules.condition.ConditionValueExpression;
 import org.opensearch.securityanalytics.rules.condition.ConditionType;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaConditionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
+import org.opensearch.securityanalytics.rules.objects.SigmaCondition;
+import org.opensearch.securityanalytics.rules.objects.SigmaRule;
 import org.opensearch.securityanalytics.rules.types.SigmaBool;
 import org.opensearch.securityanalytics.rules.types.SigmaCIDRExpression;
 import org.opensearch.securityanalytics.rules.types.SigmaCompareExpression;
@@ -120,6 +124,17 @@ public class OSQueryBackend extends QueryBackend {
 
     private static final List<Class<?>> precedence = Arrays.asList(ConditionNOT.class, ConditionAND.class, ConditionOR.class);
 
+    /**
+     * Whether a value that needs its case is matched on the case-preserving sub-field of its field.
+     *
+     * <p>The detector query index and the logtest index lowercase every string field, so a rule
+     * matches whatever the case, and keep the case in the {@code cased} sub-field of the fields a
+     * query names with it. The {@code cased} modifier and {@code |re} match that sub-field. An
+     * aggregation rule is the exception: its query runs against the event indices, which have no
+     * such sub-field and keep the case, so it is compiled without one.
+     */
+    private boolean caseSubFields = true;
+
     public OSQueryBackend(Map<String, String> fieldMappings, boolean enableFieldMappings) throws IOException {
         super(fieldMappings, true, enableFieldMappings, true);
         this.tokenSeparator = " ";
@@ -149,6 +164,33 @@ public class OSQueryBackend extends QueryBackend {
         this.aggCountQuery = "{\"%s\":{\"terms\":{\"field\":\"%s\"}}}";
         this.bucketTriggerQuery = "{\"buckets_path\":{\"%s\":\"%s\"},\"parent_bucket_path\":\"%s\",\"script\":{\"source\":\"params.%s %s %s\",\"lang\":\"painless\"}}";
         this.bucketTriggerScript = "params.%s %s %s";
+    }
+
+    /**
+     * Converts a rule, matching its case-sensitive values on the case-preserving sub-field unless
+     * the rule aggregates (see {@link #caseSubFields}).
+     */
+    @Override
+    public List<Object> convertRule(SigmaRule rule) throws SigmaValueError, SigmaConditionError {
+        this.caseSubFields =
+                rule.getDetection().getParsedCondition().stream().noneMatch(SigmaCondition::hasAggregation);
+        try {
+            return super.convertRule(rule);
+        } finally {
+            this.caseSubFields = true;
+        }
+    }
+
+    /**
+     * The field a value is matched on: the field, which the query index lowercases, or its
+     * case-preserving sub-field when the value needs its case.
+     *
+     * @param field the field of the detection item, after the field mappings.
+     * @param cased whether the value is matched with its case.
+     * @return the field name to write in the query.
+     */
+    private String queryField(String field, boolean cased) {
+        return cased && this.caseSubFields ? field + "." + DetectorMonitorConfig.CASED_SUB_FIELD : field;
     }
 
     @Override
@@ -306,9 +348,10 @@ public class OSQueryBackend extends QueryBackend {
 
         String field = getFinalField(condition.getField());
         ruleQueryFields.put(field, Map.of("type", "text", "analyzer", "rule_analyzer"));
-        String convertedExpr = String.format(Locale.getDefault(), expr, field, this.convertValueStr(value));
+        String queryField = this.queryField(field, value.isCased());
+        String convertedExpr = String.format(Locale.getDefault(), expr, queryField, this.convertValueStr(value));
         if (applyDeMorgans) {
-            convertedExpr = String.format(Locale.getDefault(), exprWithDeMorgansApplied, field, this.convertValueStr(value));
+            convertedExpr = String.format(Locale.getDefault(), exprWithDeMorgansApplied, queryField, this.convertValueStr(value));
         }
         return convertedExpr;
     }
@@ -364,11 +407,16 @@ public class OSQueryBackend extends QueryBackend {
     public Object convertConditionFieldEqValRe(ConditionFieldEqualsValueExpression condition, boolean applyDeMorgans) {
         String field = getFinalField(condition.getField());
         ruleQueryFields.put(field, Map.of("type", "text", "analyzer", "rule_analyzer"));
+        SigmaRegularExpression regexp = (SigmaRegularExpression) condition.getValue();
+        // Sigma's |re is case-sensitive, so it matches the case-preserving sub-field. With the i flag
+        // it matches the field, whose analysis lowercases the value and, when the query is parsed,
+        // the pattern too.
+        String queryField = this.queryField(field, !regexp.isIgnoreCase());
         String exprWithDeMorgansApplied = this.notToken + " " + this.reExpression;
         if (applyDeMorgans) {
-            return String.format(Locale.getDefault(), exprWithDeMorgansApplied, field, convertValueRe((SigmaRegularExpression) condition.getValue()));
+            return String.format(Locale.getDefault(), exprWithDeMorgansApplied, queryField, convertValueRe(regexp));
         }
-        return String.format(Locale.getDefault(), this.reExpression, field, convertValueRe((SigmaRegularExpression) condition.getValue()));
+        return String.format(Locale.getDefault(), this.reExpression, queryField, convertValueRe(regexp));
     }
 
     @Override

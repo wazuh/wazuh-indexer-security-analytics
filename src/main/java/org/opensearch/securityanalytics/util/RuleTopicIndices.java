@@ -91,13 +91,38 @@ public class RuleTopicIndices {
                         actionListener::onFailure));
     }
 
-    public boolean ruleTopicIndexTemplateExists() {
-        ClusterState clusterState = clusterService.state();
-        return clusterState
+    /**
+     * Whether the query index template exists and carries the analysis of this version.
+     *
+     * <p>The template is put again only when a detector is created or updated, so after an upgrade
+     * the one in the cluster can still be the previous version's, without the lowercasing chains. An
+     * index created from it refuses the mappings that name them.
+     *
+     * @return true when the template exists and has the case-insensitive analysis.
+     */
+    public boolean ruleTopicIndexTemplateIsCurrent() {
+        ClusterState clusterState = this.clusterService.state();
+        ComposableIndexTemplate template =
+                clusterState
                         .metadata()
                         .templatesV2()
-                        .get(DetectorMonitorConfig.OPENSEARCH_SAP_RULE_INDEX_TEMPLATE)
-                != null;
+                        .get(DetectorMonitorConfig.OPENSEARCH_SAP_RULE_INDEX_TEMPLATE);
+        return RuleTopicIndices.isCurrent(template);
+    }
+
+    /**
+     * Whether a query index template carries the analysis of this version.
+     *
+     * @param template the template, or null when there is none.
+     * @return true when it has the case-insensitive analysis.
+     */
+    static boolean isCurrent(ComposableIndexTemplate template) {
+        if (template == null || template.template() == null || template.template().settings() == null) {
+            return false;
+        }
+        Settings settings =
+                Settings.builder().put(template.template().settings()).normalizePrefix("index.").build();
+        return DetectorMonitorConfig.hasCaseInsensitiveAnalysis(settings);
     }
 
     private void getAllRuleIndices(ActionListener<List<String>> listener) {
