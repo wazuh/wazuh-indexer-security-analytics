@@ -17,7 +17,9 @@ import org.opensearch.securityanalytics.rules.utils.Either;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 public class SigmaDetectionItemTests extends OpenSearchTestCase {
 
@@ -138,5 +140,20 @@ public class SigmaDetectionItemTests extends OpenSearchTestCase {
         SigmaDetectionItem expectedDetectionItem = new SigmaDetectionItem(null, Collections.emptyList(), List.of(new SigmaString("test")), null, null, false);
         Assert.assertTrue(actualDetectionItem.getValue().get(0) instanceof SigmaString);
         Assert.assertEquals(((SigmaString) expectedDetectionItem.getValue().get(0)).getOriginal(), ((SigmaString) actualDetectionItem.getValue().get(0)).getOriginal());
+    }
+
+    public void testKeywordModifiersNeedAField() {
+        Map<String, Object> keywords = new LinkedHashMap<>();
+        keywords.put("|cidr", "10.0.0.0/8");
+        keywords.put("|windash", "x");
+        keywords.put("|exists", true);
+        keywords.put("|gt", 5);
+        keywords.put("|wide|base64offset", "x");
+        for (Map.Entry<String, Object> keyword: keywords.entrySet()) {
+            String key = keyword.getKey();
+            String modifier = key.substring(key.lastIndexOf('|') + 1);
+            SigmaModifierError e = Assert.assertThrows(key, SigmaModifierError.class, () -> SigmaDetectionItem.fromMapping(key, Either.left(keyword.getValue())));
+            Assert.assertEquals(key, "Modifier '" + modifier + "' needs a field name, it cannot be used in a keyword detection", e.getMessage());
+        }
     }
 }

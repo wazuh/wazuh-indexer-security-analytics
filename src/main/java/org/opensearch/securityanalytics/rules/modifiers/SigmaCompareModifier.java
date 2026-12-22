@@ -26,7 +26,7 @@ public class SigmaCompareModifier extends SigmaValueModifier {
 
     @Override
     public Pair<Class<?>, Class<?>> getTypeHints() {
-        return Pair.of(SigmaNumber.class, SigmaCompareExpression.class);
+        return Pair.of(SigmaNumber.class, null);
     }
 
     @Override

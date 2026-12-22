@@ -22,13 +22,18 @@ import java.util.Objects;
 
 public class SigmaNumber implements SigmaType {
 
-    private Either<Integer, Float> numOpt;
+    private Either<Long, Double> numOpt;
 
-    public SigmaNumber(int numOpt1) {
+    public SigmaNumber(long numOpt1) {
         this.numOpt = Either.left(numOpt1);
     }
 
     public SigmaNumber(float numOpt2) {
+        // Through its decimal text, so that 12.34f stays 12.34 and not 12.34000015258789.
+        this.numOpt = Either.right(Double.parseDouble(Float.toString(numOpt2)));
+    }
+
+    public SigmaNumber(double numOpt2) {
         this.numOpt = Either.right(numOpt2);
     }
 
@@ -50,7 +55,7 @@ public class SigmaNumber implements SigmaType {
         return numOpt.isLeft() ? Objects.hashCode(numOpt.getLeft()) : Objects.hashCode(numOpt.get());
     }
 
-    public Either<Integer, Float> getNumOpt() {
+    public Either<Long, Double> getNumOpt() {
         return numOpt;
     }
 

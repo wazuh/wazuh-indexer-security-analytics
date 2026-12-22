@@ -25,8 +25,12 @@ public class SigmaTypeFacade {
             return new SigmaBool((Boolean) val);
         } else if (val.getClass().equals(Integer.class)) {
             return new SigmaNumber((Integer) val);
+        } else if (val.getClass().equals(Long.class)) {
+            return new SigmaNumber((Long) val);
         } else if (val.getClass().equals(Float.class)) {
             return new SigmaNumber((Float) val);
+        } else if (val.getClass().equals(Double.class) && Double.isFinite((Double) val)) {
+            return new SigmaNumber((Double) val);
         } else if (val.getClass().equals(String.class)) {
             return new SigmaString((String) val);
         } else {
