@@ -255,6 +255,29 @@ public class WazuhExtensionsTests extends OpenSearchTestCase {
                         .anyMatch(e -> e.getMessage().contains("Unknown compliance framework")));
     }
 
+    public void testNullComplianceRequirementIsSkipped() {
+        String yaml =
+                "title: Null Requirement\n"
+                        + "id: 12345678-1234-1234-1234-123456789012\n"
+                        + "status: experimental\n"
+                        + "level: high\n"
+                        + "logsource:\n"
+                        + "    product: qa-product\n"
+                        + "detection:\n"
+                        + "    selection:\n"
+                        + "        event.id: 16\n"
+                        + "    condition: selection\n"
+                        + "compliance: {\"pci_dss\": [null, \"1.1\"]}\n";
+
+        SigmaRule rule = SigmaRule.fromYaml(yaml, true);
+
+        Assert.assertTrue(
+                rule.getErrors().getErrors().toString(), rule.getErrors().getErrors().isEmpty());
+        SigmaCompliance.ComplianceEntry entry = rule.getCompliance().getEntries().get(0);
+        Assert.assertEquals("PCI DSS", entry.getName());
+        Assert.assertEquals(List.of("1.1"), entry.getRequirementIds());
+    }
+
     public void testUnknownWCSFields() {
         String yaml =
                 "title: Unknown Field\n"

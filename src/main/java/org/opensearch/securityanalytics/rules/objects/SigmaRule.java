@@ -227,7 +227,7 @@ public class SigmaRule {
         }
 
         SigmaLevel level = null;
-        if (rule.containsKey("level")) {
+        if (rule.get("level") != null) {
             try {
                 level = SigmaLevel.valueOf(rule.get("level").toString().toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException ex) {
@@ -238,7 +238,7 @@ public class SigmaRule {
         }
 
         SigmaStatus status = null;
-        if (rule.containsKey("status")) {
+        if (rule.get("status") != null) {
             try {
                 status = SigmaStatus.valueOf(rule.get("status").toString().toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException ex) {
@@ -276,9 +276,10 @@ public class SigmaRule {
         }
 
         SigmaDetections detections = null;
-        if (rule.containsKey("detection")) {
+        Object detectionObj = rule.get("detection");
+        if (detectionObj instanceof Map) {
             try {
-                detections = SigmaDetections.fromDict((Map<String, Object>) rule.get("detection"));
+                detections = SigmaDetections.fromDict((Map<String, Object>) detectionObj);
             } catch (SigmaConditionError ex) {
                 // Reported as it is: it names what is wrong with the condition, which a "must have
                 // a detection" error would hide.
@@ -290,16 +291,49 @@ public class SigmaRule {
                         new SigmaDetectionError(
                                 "Sigma rule must have a detection definitions: " + ex.getMessage()));
             }
+        } else if (detectionObj != null) {
+            errors.addError(new SigmaDetectionError("Sigma rule detection must be an object"));
         } else {
             errors.addError(new SigmaDetectionError("Sigma rule must have a detection definitions"));
         }
 
-        List<String> ruleTagsStr = (List<String>) rule.get("tags");
+        List<String> ruleTagsStr = SigmaRule.readStringList("tags", rule.get("tags"), errors);
         List<SigmaRuleTag> ruleTags = new ArrayList<>();
         if (ruleTagsStr != null) {
+            List<String> tagProblems = new ArrayList<>();
             for (String ruleTag : ruleTagsStr) {
-                ruleTags.add(SigmaRuleTag.fromStr(ruleTag));
+                try {
+                    ruleTags.add(SigmaRuleTag.fromStr(ruleTag));
+                } catch (SigmaError ex) {
+                    tagProblems.add(ex.getMessage());
+                }
             }
+            // One error for all the tags: the response keys each error by its class, so a second
+            // SigmaError would repeat the key.
+            if (!tagProblems.isEmpty()) {
+                errors.addError(new SigmaError(String.join("; ", tagProblems)));
+            }
+        }
+
+        List<String> references =
+                SigmaRule.readStringList(
+                        "references",
+                        (metadata != null
+                                        && metadata.getReferences() != null
+                                        && !metadata.getReferences().isEmpty())
+                                ? metadata.getReferences()
+                                : rule.get("references"),
+                        errors);
+        List<String> falsePositives =
+                SigmaRule.readStringList("falsepositives", rule.get("falsepositives"), errors);
+        references = SigmaRule.withoutNullItems(references);
+        falsePositives = SigmaRule.withoutNullItems(falsePositives);
+        List<String> fields = null;
+        Object fieldsObj = rule.get("fields");
+        if (fieldsObj instanceof List) {
+            fields = (List<String>) fieldsObj;
+        } else if (fieldsObj != null) {
+            errors.addError(new SigmaError("Sigma rule fields must be a list"));
         }
 
         SigmaMitre mitre = null;
@@ -334,9 +368,9 @@ public class SigmaRule {
             }
         }
 
-        if (rule.containsKey("detection")) {
+        if (detectionObj instanceof Map) {
             try {
-                WCSFieldValidator.validateDetectionFields((Map<String, Object>) rule.get("detection"));
+                WCSFieldValidator.validateDetectionFields((Map<String, Object>) detectionObj);
             } catch (SigmaError ex) {
                 errors.addError(ex);
             }
@@ -355,12 +389,6 @@ public class SigmaRule {
                 (metadata != null && metadata.getAuthor() != null)
                         ? metadata.getAuthor()
                         : (rule.get("author") != null ? rule.get("author").toString() : null);
-        List<String> references =
-                (metadata != null
-                                && metadata.getReferences() != null
-                                && !metadata.getReferences().isEmpty())
-                        ? metadata.getReferences()
-                        : (rule.get("references") != null ? (List<String>) rule.get("references") : null);
 
         SigmaRule parsed =
                 new SigmaRule(
@@ -374,8 +402,8 @@ public class SigmaRule {
                         ruleTags,
                         author,
                         ruleDate,
-                        rule.get("fields") != null ? (List<String>) rule.get("fields") : null,
-                        rule.get("falsepositives") != null ? (List<String>) rule.get("falsepositives") : null,
+                        fields,
+                        falsePositives,
                         level,
                         errors,
                         metadata,
@@ -383,6 +411,50 @@ public class SigmaRule {
                         compliance);
         parsed.setSigmaId(sigmaId);
         return parsed;
+    }
+
+    /**
+     * Reads an optional field of the rule that holds a list of strings. A {@code null} value reads as
+     * absent, and so does a value that is not a list of strings, which is also recorded in {@code
+     * errors}. {@code null} items are kept: {@link #withoutNullItems(List)} drops them from the lists
+     * that the rule document stores.
+     *
+     * @param field the name of the field, for the error message
+     * @param value the raw value of the field
+     * @param errors the errors of the rule
+     * @return the list, or {@code null} when the value is absent or of the wrong type
+     */
+    @SuppressWarnings("unchecked")
+    private static List<String> readStringList(
+            String field, Object value, CompositeSigmaErrors errors) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof List
+                && ((List<Object>) value)
+                        .stream().allMatch(item -> item == null || item instanceof String)) {
+            return (List<String>) value;
+        }
+        errors.addError(new SigmaError("Sigma rule " + field + " must be a list of strings"));
+        return null;
+    }
+
+    /**
+     * Copies a list of the rule without its {@code null} items. The rule document stores each item of
+     * the references and the false positives as a value, and a {@code null} value cannot be read back
+     * from the stored document.
+     *
+     * @param list the list read from the rule, left unchanged
+     * @return a new list without {@code null} items, or {@code null} when {@code list} is {@code
+     *     null}
+     */
+    private static List<String> withoutNullItems(List<String> list) {
+        if (list == null) {
+            return null;
+        }
+        List<String> items = new ArrayList<>(list);
+        items.removeIf(item -> item == null);
+        return items;
     }
 
     /**
