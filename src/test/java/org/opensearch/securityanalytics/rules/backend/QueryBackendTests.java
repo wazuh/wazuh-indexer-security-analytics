@@ -1809,8 +1809,8 @@ public class QueryBackendTests extends OpenSearchTestCase {
      */
     public void testConvertValueRegexEscapesSlashOnce()
             throws IOException, SigmaError, CompositeSigmaErrors {
-        Assert.assertEquals("mappedA: /.*(x[\\/-]enc).*/", firstQuery("fieldA1|re: 'x[/-]enc'"));
-        Assert.assertEquals("mappedA: /.*(x[\\/-]enc).*/", firstQuery("fieldA1|re: 'x[\\/-]enc'"));
+        Assert.assertEquals("mappedA: /.*(x[\\/\\-]enc).*/", firstQuery("fieldA1|re: 'x[/-]enc'"));
+        Assert.assertEquals("mappedA: /.*(x[\\/\\-]enc).*/", firstQuery("fieldA1|re: 'x[\\/-]enc'"));
         Assert.assertEquals("mappedA: /.*(a(-|\\/)b).*/", firstQuery("fieldA1|re: 'a(-|/)b'"));
     }
 
@@ -1818,6 +1818,51 @@ public class QueryBackendTests extends OpenSearchTestCase {
     public void testConvertValueRegexEscapesQuoteOnce()
             throws IOException, SigmaError, CompositeSigmaErrors {
         Assert.assertEquals("mappedA: /.*(a\\\"b).*/", firstQuery("fieldA1|re: 'a\\\"b'"));
+    }
+
+    /**
+     * A {@code -} just before the {@code ]} that closes a class is a literal dash in Java, but Lucene
+     * reads it as a range up to {@code ]}, so it is escaped. The space is compiled to {@code _ws_}.
+     */
+    public void testConvertValueRegexEscapesTrailingDashInClass()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        Assert.assertEquals("mappedA: /.*([ab\\-]).*/", firstQuery("fieldA1|re: '[ab-]'"));
+        Assert.assertEquals(
+                "mappedA: /.*([\u2013\u2014\u2015\\-]enc).*/",
+                firstQuery("fieldA1|re: '[\u2013\u2014\u2015-]enc'"));
+        Assert.assertEquals("mappedA: /.*(a[_ws_\\-]b).*/", firstQuery("fieldA1|re: 'a[ -]b'"));
+        Assert.assertEquals("mappedA: /.*([+\\-][0-9]).*/", firstQuery("fieldA1|re: '[+-][0-9]'"));
+        Assert.assertEquals("mappedA: /.*([^a\\-]).*/", firstQuery("fieldA1|re: '[^a-]'"));
+    }
+
+    /** A {@code ]} that opens a class is a member of it in Java and in Lucene, so it stays. */
+    public void testConvertValueRegexKeepsLeadingBracketInClass()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        Assert.assertEquals("mappedA: /.*([]a\\-]).*/", firstQuery("fieldA1|re: '[]a-]'"));
+        Assert.assertEquals("mappedA: /.*([^]a\\-]).*/", firstQuery("fieldA1|re: '[^]a-]'"));
+        Assert.assertEquals("mappedA: /.*([]-a]).*/", firstQuery("fieldA1|re: '[]-a]'"));
+    }
+
+    /** A Java nested class or intersection has no Lucene form: it is left as it is, as before. */
+    public void testConvertValueRegexKeepsNestedClass()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        Assert.assertEquals("mappedA: /.*([a[b-]]).*/", firstQuery("fieldA1|re: '[a[b-]]'"));
+        Assert.assertEquals("mappedA: /.*([a&&b-]).*/", firstQuery("fieldA1|re: '[a&&b-]'"));
+    }
+
+    /**
+     * A dash that is first in its class, part of a range or already escaped, and one outside a class,
+     * stay as they are: Lucene reads them as Java does.
+     */
+    public void testConvertValueRegexKeepsOtherDashes()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        Assert.assertEquals("mappedA: /.*([-ab]).*/", firstQuery("fieldA1|re: '[-ab]'"));
+        Assert.assertEquals("mappedA: /.*([-]).*/", firstQuery("fieldA1|re: '[-]'"));
+        Assert.assertEquals("mappedA: /.*([^-]).*/", firstQuery("fieldA1|re: '[^-]'"));
+        Assert.assertEquals("mappedA: /.*([a-z]).*/", firstQuery("fieldA1|re: '[a-z]'"));
+        Assert.assertEquals("mappedA: /.*([a\\-]).*/", firstQuery("fieldA1|re: '[a\\-]'"));
+        Assert.assertEquals("mappedA: /.*(a-]).*/", firstQuery("fieldA1|re: 'a-]'"));
+        Assert.assertEquals("mappedA: /.*([a-c]-]).*/", firstQuery("fieldA1|re: '[a-c]-]'"));
     }
 
     /**

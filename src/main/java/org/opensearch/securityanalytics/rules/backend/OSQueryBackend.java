@@ -547,6 +547,14 @@ public class OSQueryBackend extends QueryBackend {
      * unescaped {@code /} would end the regexp early, and an unescaped {@code "} would open a Lucene
      * string literal.
      *
+     * <p>Inside a character class, a {@code -} just before the closing {@code ]}, after other
+     * members of the class, gets a backslash too. Java reads it as a literal dash, but Lucene reads
+     * it as a range up to {@code ]}: {@code [ab-]} would be the range {@code b-]}, which fails, and
+     * OpenSearch then matches nothing. A {@code -} that is the only member, as in {@code [-]} or
+     * {@code [^-]}, Lucene already reads as a literal, so it is left as it is. A class that holds a
+     * {@code [} or {@code &&}, a Java nested class or intersection that Lucene cannot express, and
+     * anything after it, are left as they are.
+     *
      * @param regex the Sigma pattern as written.
      * @param escaped the characters to escape when the pattern has not escaped them.
      * @param escapeChar the escape character, a backslash.
@@ -554,17 +562,49 @@ public class OSQueryBackend extends QueryBackend {
      */
     static String escapeRe(String regex, List<String> escaped, String escapeChar) {
         StringBuilder out = new StringBuilder(regex.length() + 8);
+        boolean inClass = false;
+        boolean nested = false;
+        int classStart = -1;
         for (int i = 0; i < regex.length(); i++) {
             char c = regex.charAt(i);
             if (c == '\\' && i + 1 < regex.length()) {
                 // An escape the rule wrote: keep it and the character it escapes as they are.
                 out.append(c).append(regex.charAt(++i));
-            } else {
-                if (escaped.contains(String.valueOf(c))) {
-                    out.append(escapeChar);
-                }
-                out.append(c);
+                continue;
             }
+            if (!inClass && c == '[') {
+                inClass = true;
+                out.append(c);
+                if (i + 1 < regex.length() && regex.charAt(i + 1) == '^') {
+                    out.append(regex.charAt(++i));
+                }
+                classStart = i + 1;
+                if (i + 1 < regex.length() && regex.charAt(i + 1) == ']') {
+                    // A ] that opens the class is a member of it, in Java and in Lucene.
+                    out.append(regex.charAt(++i));
+                }
+                continue;
+            }
+            if (inClass
+                    && (c == '['
+                            || (c == '&' && i + 1 < regex.length() && regex.charAt(i + 1) == '&'))) {
+                // A Java nested class or intersection: Lucene has neither, so leave the rest alone.
+                nested = true;
+            } else if (inClass && c == ']') {
+                inClass = false;
+            } else if (inClass
+                    && !nested
+                    && c == '-'
+                    && i > classStart
+                    && i + 1 < regex.length()
+                    && regex.charAt(i + 1) == ']') {
+                // Java reads a - that closes the class as a literal, Lucene as a range start.
+                out.append(escapeChar);
+            }
+            if (escaped.contains(String.valueOf(c))) {
+                out.append(escapeChar);
+            }
+            out.append(c);
         }
         return out.toString();
     }
@@ -597,8 +637,8 @@ public class OSQueryBackend extends QueryBackend {
     private static String toLuceneRegex(String rawPattern, String escapedPattern) {
         // Whether a trailing $ is an anchor depends on the backslashes before it, so the anchors are
         // read off the raw pattern. Escaping only inserts a backslash before an unescaped quote or
-        // slash, never before ^ or $, so an anchor sits at the same end of both strings and can be
-        // trimmed off the escaped one.
+        // slash, or before a - inside a character class, never before ^ or $, so an anchor sits at
+        // the same end of both strings and can be trimmed off the escaped one.
         boolean anchoredStart = rawPattern.startsWith("^");
         boolean anchoredEnd = endsWithAnchor(rawPattern);
         String regex =
