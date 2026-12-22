@@ -27,6 +27,8 @@ import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.opensearch.action.get.GetRequest;
+import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
@@ -499,8 +501,8 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
         verify(client).search(any(SearchRequest.class), any(ActionListener.class));
     }
 
-    /** A detector with no rules, running or stopped. */
-    private static Detector detectorWithoutRules(boolean enabled) {
+    /** A detector with no rules and the given monitors. */
+    private static Detector detectorWithoutRules(boolean enabled, List<String> monitorIds) {
         DetectorInput input =
                 new DetectorInput(
                         "test",
@@ -509,28 +511,63 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
                         Collections.emptyList());
         Detector detector = randomDetectorWithInputs(List.of(input));
         detector.setEnabled(enabled);
+        detector.setMonitorIds(monitorIds);
         return detector;
     }
 
-    public void testMayStoreWithoutMonitors_updateThatStopsTheDetector_isAllowed() {
+    public void testMayStoreWithoutMonitors_storedWithoutMonitors_isAllowedRunningOrStopped() {
         assertTrue(
                 TransportIndexDetectorAction.mayStoreWithoutMonitors(
-                        RestRequest.Method.PUT, detectorWithoutRules(false)));
+                        detectorWithoutRules(true, List.of())));
+        assertTrue(
+                TransportIndexDetectorAction.mayStoreWithoutMonitors(
+                        detectorWithoutRules(false, List.of())));
     }
 
-    public void testMayStoreWithoutMonitors_updateThatKeepsItRunning_isRefused() {
+    public void testMayStoreWithoutMonitors_storedWithMonitors_isRefused() {
         assertFalse(
                 TransportIndexDetectorAction.mayStoreWithoutMonitors(
-                        RestRequest.Method.PUT, detectorWithoutRules(true)));
+                        detectorWithoutRules(false, List.of("monitor-1"))));
     }
 
-    public void testMayStoreWithoutMonitors_create_isRefusedEvenStopped() {
-        assertFalse(
-                TransportIndexDetectorAction.mayStoreWithoutMonitors(
-                        RestRequest.Method.POST, detectorWithoutRules(false)));
-        assertFalse(
-                TransportIndexDetectorAction.mayStoreWithoutMonitors(
-                        RestRequest.Method.POST, detectorWithoutRules(true)));
+    /** A POST, or a PUT on an id that no detector uses. */
+    public void testMayStoreWithoutMonitors_noStoredDetector_isRefused() {
+        assertFalse(TransportIndexDetectorAction.mayStoreWithoutMonitors(null));
+    }
+
+    /** With no workflow to revert, a failed write must still answer the request. */
+    @SuppressWarnings("unchecked")
+    public void testIndexDetector_writeFailsWithoutWorkflow_answersTheRequest() throws Exception {
+        Client client = mock(Client.class);
+        OpenSearchStatusException writeFailure =
+                new OpenSearchStatusException("index is blocked", RestStatus.FORBIDDEN);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<IndexResponse>>getArgument(1).onFailure(writeFailure);
+                            return null;
+                        })
+                .when(client)
+                .index(any(IndexRequest.class), any(ActionListener.class));
+        Detector detector = detectorWithoutRules(false, List.of());
+        detector.setWorkflowIds(List.of());
+        CapturingListener listener = new CapturingListener();
+
+        createAction(client)
+                .new AsyncIndexDetectorsAction(
+                        null,
+                        mock(Task.class),
+                        new IndexDetectorRequest(
+                                "detector-1",
+                                WriteRequest.RefreshPolicy.IMMEDIATE,
+                                RestRequest.Method.PUT,
+                                detector),
+                        listener)
+                .indexDetector();
+
+        assertNotNull("the request was never answered", listener.failure);
+        assertTrue(
+                String.valueOf(listener.failure.getMessage()),
+                String.valueOf(listener.failure.getMessage()).contains("index is blocked"));
     }
 
     public void testValidateRuleCount_emptyRules_returnsNull() {

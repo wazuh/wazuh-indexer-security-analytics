@@ -174,10 +174,9 @@ public class TransportIndexDetectorAction
     private static final String CUSTOM_SPACE = "custom";
 
     /**
-     * Error raised when a detector resolves to zero monitors because it has no compatible rules.
-     * Raised on create and on an update that leaves the detector running, so the wording states the
-     * requirement rather than the operation, and points at the most frequent cause, every rule of the
-     * detector being disabled. An update that stops the detector is not refused, see {@link
+     * Error raised when a detector resolves to zero monitors because it has no compatible rules. It
+     * points at the most frequent cause, every rule of the detector being disabled. An update of a
+     * stored detector that already has no monitors is not refused, see {@link
      * #mayStoreWithoutMonitors}.
      */
     static final String NO_COMPATIBLE_RULES_ERROR =
@@ -188,18 +187,19 @@ public class TransportIndexDetectorAction
      * Whether a detector that resolves to zero monitors may still be stored, instead of being refused
      * with {@link #NO_COMPATIBLE_RULES_ERROR}.
      *
-     * <p>Only an update that stops the detector qualifies. A detector whose rules are all disabled
-     * loses its monitors but keeps running, and every later update builds its monitors from scratch:
-     * refusing an update that stops it would leave the user no way to stop it but deleting it. A
-     * stopped detector without monitors runs nothing, and gets its monitors back once one of its rules
-     * is enabled again. Creating a detector, or keeping one running, still needs an enabled rule.
+     * <p>Only the update of a stored detector that already has no monitors qualifies. A detector
+     * loses its monitors when all of its rules are disabled, and every later update builds them from
+     * scratch. Such a detector runs nothing before or after the update, and refusing it would block
+     * stopping the detector and deleting its disabled rules. It gets its monitors back once one of
+     * its rules is enabled again. Creating a detector, also through an update of an id that no
+     * detector uses, still needs an enabled rule.
      *
-     * @param method the method of the request storing the detector.
-     * @param detector the detector being stored.
+     * @param storedDetector the detector as stored before the request, or {@code null} when the
+     *     request creates it.
      * @return true if the detector may be stored without monitors.
      */
-    static boolean mayStoreWithoutMonitors(Method method, Detector detector) {
-        return method == Method.PUT && !detector.getEnabled();
+    static boolean mayStoreWithoutMonitors(Detector storedDetector) {
+        return storedDetector != null && storedDetector.getMonitorIds().isEmpty();
     }
 
     /** Error raised when a detector has no input. */
@@ -946,7 +946,7 @@ public class TransportIndexDetectorAction
                                         },
                                         listener::onFailure);
                             } else {
-                                // Failure if detector doesn't have any monitor, unless it is being stopped
+                                // Failure if detector doesn't have any monitor, unless it is stored without one
                                 if (monitorRequests.isEmpty()) {
                                     if (allowNoMonitors) {
                                         listener.onResponse(Collections.emptyList());
@@ -2192,6 +2192,12 @@ public class TransportIndexDetectorAction
         private Boolean previousEnabled;
 
         /**
+         * Whether this request may store the detector without monitors. Decided from the stored
+         * detector, so it stays {@code false} when the request creates one.
+         */
+        private boolean allowNoMonitors;
+
+        /**
          * The query index this update moves the detector away from, deleted once the detector is
          * stored, or {@code null} when the detector keeps its query index.
          */
@@ -2505,6 +2511,7 @@ public class TransportIndexDetectorAction
         }
 
         void onGetResponse(Detector currentDetector, User user) {
+            this.allowNoMonitors = TransportIndexDetectorAction.mayStoreWithoutMonitors(currentDetector);
             if (this.request.getDetector().getEnabled() && currentDetector.getEnabled()) {
                 this.request.getDetector().setEnabledTime(currentDetector.getEnabledTime());
             }
@@ -2930,8 +2937,7 @@ public class TransportIndexDetectorAction
                         listener,
                         this.request.getRefreshPolicy(),
                         new ArrayList<>(ruleFieldNames),
-                        TransportIndexDetectorAction.mayStoreWithoutMonitors(
-                                this.request.getMethod(), detector));
+                        this.allowNoMonitors);
             } else if (this.request.getMethod() == Method.PUT) {
                 TransportIndexDetectorAction.this.updateMonitorFromQueries(
                         queries,
@@ -3081,9 +3087,16 @@ public class TransportIndexDetectorAction
 
                         @Override
                         public void onFailure(Exception e) {
+                            List<String> workflowIds =
+                                    AsyncIndexDetectorsAction.this.request.getDetector().getWorkflowIds();
+                            if (workflowIds == null || workflowIds.isEmpty()) {
+                                // A detector stored without monitors has no workflow to revert
+                                AsyncIndexDetectorsAction.this.onFailures(e);
+                                return;
+                            }
                             // Revert the workflow and monitors created in previous steps
                             TransportIndexDetectorAction.this.workflowService.deleteWorkflow(
-                                    AsyncIndexDetectorsAction.this.request.getDetector().getWorkflowIds().get(0),
+                                    workflowIds.get(0),
                                     new ActionListener<>() {
                                         @Override
                                         public void onResponse(DeleteWorkflowResponse deleteWorkflowResponse) {
