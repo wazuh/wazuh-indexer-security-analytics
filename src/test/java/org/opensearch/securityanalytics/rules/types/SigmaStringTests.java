@@ -23,6 +23,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.junit.Assert;
 
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.opensearch.securityanalytics.rules.types.SigmaString.SpecialChars.WILDCARD_MULTI;
@@ -257,6 +258,13 @@ public class SigmaStringTests extends OpenSearchTestCase {
 
     public void testStringHashCodeDiffersForDifferentValues() {
         Assert.assertNotEquals(new SigmaString("abc").hashCode(), new SigmaString("xyz").hashCode());
+    }
+
+    public void testGetBytesKeepsSpaces() {
+        Assert.assertEquals(
+                "a b", new String(new SigmaString("a b").getBytes(), StandardCharsets.UTF_8));
+        Assert.assertEquals(
+                "a_ws_b", new String(new SigmaString("a_ws_b").getBytes(), StandardCharsets.UTF_8));
     }
 
     private SigmaString sigmaString() {

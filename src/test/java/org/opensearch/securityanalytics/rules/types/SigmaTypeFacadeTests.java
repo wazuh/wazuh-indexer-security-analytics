@@ -27,6 +27,16 @@ public class SigmaTypeFacadeTests extends OpenSearchTestCase {
         Assert.assertEquals("12.34", sigmaType.toString());
     }
 
+    public void testConversionLongAndDouble() {
+        SigmaType longType = SigmaTypeFacade.sigmaType(5000000000L);
+        Assert.assertTrue(longType instanceof SigmaNumber);
+        Assert.assertEquals("5000000000", longType.toString());
+
+        SigmaType doubleType = SigmaTypeFacade.sigmaType(7.5d);
+        Assert.assertTrue(doubleType instanceof SigmaNumber);
+        Assert.assertEquals("7.5", doubleType.toString());
+    }
+
     public void testConversionBool() {
         SigmaType sigmaType = SigmaTypeFacade.sigmaType(true);
         Assert.assertTrue(sigmaType instanceof SigmaBool);

@@ -9,6 +9,7 @@ import org.opensearch.securityanalytics.rules.exceptions.SigmaModifierError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaRegularExpressionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaTypeError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
+import org.opensearch.securityanalytics.rules.objects.SigmaDetectionItem;
 import org.opensearch.securityanalytics.rules.types.SigmaCompareExpression;
 import org.opensearch.securityanalytics.rules.types.SigmaNumber;
 import org.opensearch.securityanalytics.rules.types.SigmaString;
@@ -52,5 +53,10 @@ public class SigmaCompareModifierTests extends SigmaModifierTests {
         assertThrows(SigmaTypeError.class, () -> {
             new SigmaGreaterThanEqualModifier(dummyDetectionItem(), Collections.emptyList()).apply(Either.left(new SigmaString("123")));
         });
+    }
+
+    public void testCompareAfterCompareIsRefused() {
+        SigmaTypeError e = Assert.assertThrows(SigmaTypeError.class, () -> SigmaDetectionItem.fromMapping("field|gt|lt", Either.left(5)));
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("SigmaLessThanModifier incompatible to value type"));
     }
 }
