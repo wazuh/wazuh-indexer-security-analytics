@@ -16,6 +16,7 @@
  */
 package org.opensearch.securityanalytics.util;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchException;
@@ -167,7 +168,8 @@ public class WorkflowService {
                     @Override
                     public void onFailure(Exception e) {
                         // Remove created monitors and fail creation of workflow
-                        log.error(
+                        log.log(
+                                NodeShutdown.levelFor(Level.ERROR),
                                 "Failed workflow saving. Removing created monitors: "
                                         + addedMonitors.stream().collect(Collectors.joining()),
                                 e.getMessage());
@@ -184,7 +186,10 @@ public class WorkflowService {
 
                                     @Override
                                     public void onFailure(Exception e) {
-                                        log.error("Error deleting monitors: {}", e.getMessage());
+                                        log.log(
+                                                NodeShutdown.levelFor(Level.ERROR),
+                                                "Error deleting monitors: {}",
+                                                e.getMessage());
                                         listener.onFailure(e);
                                     }
                                 });

@@ -16,6 +16,7 @@
  */
 package org.opensearch.securityanalytics.transport;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchStatusException;
@@ -37,6 +38,7 @@ import org.opensearch.securityanalytics.action.IndexDetectorResponse;
 import org.opensearch.securityanalytics.model.Detector;
 import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.util.DetectorFactory;
+import org.opensearch.securityanalytics.util.NodeShutdown;
 import org.opensearch.tasks.Task;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -171,7 +173,10 @@ public class WTransportIndexDetectorAction
 
                     @Override
                     public void onFailure(Exception e) {
-                        log.error("Failed to query " + CTI_INTEGRATIONS_INDEX + " for detector creation", e);
+                        log.log(
+                                NodeShutdown.levelFor(Level.ERROR),
+                                "Failed to query " + CTI_INTEGRATIONS_INDEX + " for detector creation",
+                                e);
                         listener.onFailure(e);
                     }
                 });
@@ -305,7 +310,8 @@ public class WTransportIndexDetectorAction
 
                     @Override
                     public void onFailure(Exception e) {
-                        log.error(
+                        log.log(
+                                NodeShutdown.levelFor(Level.ERROR),
                                 "Failed to validate rules against SAP indices. Target rules: " + expectedRuleIds,
                                 e);
                         listener.onFailure(e);

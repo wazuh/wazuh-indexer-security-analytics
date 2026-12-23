@@ -17,6 +17,7 @@
 package org.opensearch.securityanalytics.transport;
 
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
@@ -117,6 +118,7 @@ import org.opensearch.securityanalytics.util.DetectorIndices;
 import org.opensearch.securityanalytics.util.ExceptionChecker;
 import org.opensearch.securityanalytics.util.IndexUtils;
 import org.opensearch.securityanalytics.util.MonitorService;
+import org.opensearch.securityanalytics.util.NodeShutdown;
 import org.opensearch.securityanalytics.util.ResourceLockService;
 import org.opensearch.securityanalytics.util.RuleIndices;
 import org.opensearch.securityanalytics.util.RuleTopicIndices;
@@ -960,7 +962,8 @@ public class TransportIndexDetectorAction
      * @param refreshPolicy
      * @param actionListener
      */
-    private void saveWorkflow(
+    // Package-private for tests
+    void saveWorkflow(
             Detector detector,
             List<IndexMonitorResponse> monitorResponses,
             RefreshPolicy refreshPolicy,
@@ -983,7 +986,8 @@ public class TransportIndexDetectorAction
 
                         @Override
                         public void onFailure(Exception e) {
-                            log.error("Error saving workflow: {}", e.getMessage());
+                            log.log(
+                                    NodeShutdown.levelFor(Level.ERROR), "Error saving workflow: {}", e.getMessage());
                             actionListener.onFailure(e);
                         }
                     });
@@ -1475,7 +1479,8 @@ public class TransportIndexDetectorAction
                 true);
     }
 
-    private void handleUpsertWorkflowFailure(
+    // Package-private for tests
+    void handleUpsertWorkflowFailure(
             final Exception e,
             final ActionListener<List<IndexMonitorResponse>> listener,
             final Detector detector,
@@ -1499,7 +1504,7 @@ public class TransportIndexDetectorAction
                 this.deleteMonitorStep(monitorsToBeDeleted, refreshPolicy, updatedMonitors, listener);
             }
         } else {
-            log.error("Failed to update the workflow");
+            log.log(NodeShutdown.levelFor(Level.ERROR), "Failed to update the workflow");
             listener.onFailure(e);
         }
     }
@@ -2630,7 +2635,8 @@ public class TransportIndexDetectorAction
                     });
         }
 
-        private void resolveRuleFieldNamesAndUpsertMonitorFromQueries(
+        // Package-private for tests
+        void resolveRuleFieldNamesAndUpsertMonitorFromQueries(
                 List<Pair<String, Rule>> queries,
                 Detector detector,
                 String logIndex,
@@ -2684,7 +2690,10 @@ public class TransportIndexDetectorAction
 
                         @Override
                         public void onFailure(Exception e) {
-                            log.error("Failed to fetch mappings view response for log index " + logIndex, e);
+                            log.log(
+                                    NodeShutdown.levelFor(Level.ERROR),
+                                    "Failed to fetch mappings view response for log index " + logIndex,
+                                    e);
                             listener.onFailure(e);
                         }
                     });
@@ -2922,7 +2931,7 @@ public class TransportIndexDetectorAction
                                     this.listener,
                                     () -> {
                                         if (t != null) {
-                                            log.error("exception: {}", t.getMessage());
+                                            log.log(NodeShutdown.levelFor(Level.ERROR), "exception: {}", t.getMessage());
                                             if (t instanceof OpenSearchStatusException) {
                                                 throw t;
                                             }

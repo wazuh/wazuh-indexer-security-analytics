@@ -16,6 +16,7 @@
  */
 package org.opensearch.securityanalytics.transport;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
@@ -35,6 +36,7 @@ import org.opensearch.securityanalytics.action.IndexCustomLogTypeRequest;
 import org.opensearch.securityanalytics.action.IndexCustomLogTypeResponse;
 import org.opensearch.securityanalytics.model.CustomLogType;
 import org.opensearch.securityanalytics.util.CustomLogTypeIndices;
+import org.opensearch.securityanalytics.util.NodeShutdown;
 import org.opensearch.tasks.Task;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
@@ -277,7 +279,10 @@ public class WTransportIndexIntegrationAction
                                 listener.onResponse(response);
                             },
                             exception -> {
-                                log.error("Error indexing Wazuh integration: ", exception);
+                                log.log(
+                                        NodeShutdown.levelFor(Level.ERROR),
+                                        "Error indexing Wazuh integration: ",
+                                        exception);
                                 listener.onFailure(exception);
                             }));
         } catch (IOException e) {

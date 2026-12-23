@@ -20,6 +20,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.ResourceAlreadyExistsException;
+import org.opensearch.action.ActionType;
 import org.opensearch.action.admin.cluster.health.ClusterHealthRequest;
 import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
@@ -34,6 +35,7 @@ import org.opensearch.action.support.replication.ClusterStateCreationUtils;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.health.ClusterHealthStatus;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.ClusterSettings;
@@ -43,11 +45,14 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.OpenSearchExecutors;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.commons.alerting.action.IndexMonitorResponse;
+import org.opensearch.commons.alerting.model.DataSources;
+import org.opensearch.commons.alerting.model.Monitor;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.search.SearchHits;
 import org.opensearch.securityanalytics.action.IndexDetectorRequest;
@@ -62,10 +67,16 @@ import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.model.RuleMetadata;
 import org.opensearch.securityanalytics.model.Value;
 import org.opensearch.securityanalytics.settings.SecurityAnalyticsSettings;
+import org.opensearch.securityanalytics.util.CapturedLevels;
 import org.opensearch.securityanalytics.util.DetectorIndices;
 import org.opensearch.securityanalytics.util.ExceptionChecker;
+import org.opensearch.securityanalytics.util.MonitorService;
+import org.opensearch.securityanalytics.util.NodeShutdown;
+import org.opensearch.securityanalytics.util.NodeShutdownTests;
 import org.opensearch.securityanalytics.util.RuleIndices;
 import org.opensearch.securityanalytics.util.RuleTopicIndices;
+import org.opensearch.securityanalytics.util.SecurityAnalyticsException;
+import org.opensearch.securityanalytics.util.WorkflowService;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
@@ -74,6 +85,7 @@ import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
 import org.opensearch.transport.client.ClusterAdminClient;
+import org.opensearch.transport.client.node.NodeClient;
 import org.junit.Assert;
 
 import java.lang.reflect.Method;
@@ -83,6 +95,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -1044,6 +1057,170 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
             Assert.assertTrue(
                     listener.failure.getMessage(),
                     listener.failure.getMessage().contains("rule import rejected"));
+        }
+    }
+
+    /** Requests a detector whose creation fails, and returns the lines it logs at WARN or above. */
+    private List<String> errorsWhenTheCreationFails(Exception failure) {
+        LogTypeService logTypeService = mock(LogTypeService.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<Boolean>>getArgument(1).onFailure(failure);
+                            return null;
+                        })
+                .when(logTypeService)
+                .doesLogTypeExist(any(), any());
+        TransportIndexDetectorAction action =
+                this.createAction(mock(DetectorIndices.class), logTypeService, mock(Client.class));
+        CapturingListener listener = new CapturingListener();
+        try (CapturedLevels logs = new CapturedLevels(TransportIndexDetectorAction.class);
+                CapturedLevels wrapLogs = new CapturedLevels(SecurityAnalyticsException.class)) {
+            action.new AsyncIndexDetectorsAction(null, null, requestWithIndices("source"), listener)
+                    .start();
+            assertNotNull("the failure must reach the caller", listener.failure);
+            List<String> errors = new ArrayList<>(logs.visible());
+            errors.addAll(wrapLogs.visible());
+            return errors;
+        }
+    }
+
+    /**
+     * A creation cut by this node stopping is not an error, but the caller still gets the failure.
+     */
+    public void testCreationCutByTheNodeStoppingIsNotAnError() {
+        for (Exception failure :
+                List.of(
+                        new NodeClosedException((DiscoveryNode) null), new IllegalStateException("closed"))) {
+            assertEquals(2, this.errorsWhenTheCreationFails(failure).size());
+            NodeShutdownTests.stopNode();
+            try {
+                assertEquals(List.of(), this.errorsWhenTheCreationFails(failure));
+            } finally {
+                NodeShutdown.watch(NodeShutdownTests.idleComponent());
+            }
+        }
+    }
+
+    /**
+     * Saves the workflow of a detector with every request to Alerting failing, so the monitors made
+     * for it cannot be deleted either, and returns the lines logged at WARN or above.
+     */
+    @SuppressWarnings("unchecked")
+    private List<String> visibleWhenTheWorkflowFails(Exception failure) {
+        NodeClient client = mock(NodeClient.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<?>>getArgument(2).onFailure(failure);
+                            return null;
+                        })
+                .when(client)
+                .execute(any(ActionType.class), any(), any(ActionListener.class));
+        Detector detector = requestWithIndices("source").getDetector();
+        Monitor monitor =
+                new Monitor(
+                        "monitor",
+                        1L,
+                        detector.getName(),
+                        false,
+                        detector.getSchedule(),
+                        Instant.now(),
+                        null,
+                        Monitor.MonitorType.DOC_LEVEL_MONITOR.getValue(),
+                        null,
+                        1,
+                        List.of(),
+                        List.of(),
+                        Map.of(),
+                        new DataSources(),
+                        false,
+                        null,
+                        "test");
+        IndexMonitorResponse created = new IndexMonitorResponse("monitor", 1L, 1L, 1L, monitor);
+        List<Exception> failures = new ArrayList<>();
+        try (CapturedLevels action = new CapturedLevels(TransportIndexDetectorAction.class);
+                CapturedLevels workflow = new CapturedLevels(WorkflowService.class);
+                CapturedLevels monitors = new CapturedLevels(MonitorService.class)) {
+            this.createAction(client)
+                    .saveWorkflow(
+                            detector,
+                            List.of(created),
+                            WriteRequest.RefreshPolicy.IMMEDIATE,
+                            ActionListener.wrap(r -> {}, failures::add));
+            assertEquals("the caller still gets the failure", 1, failures.size());
+            List<String> visible = new ArrayList<>(workflow.visible());
+            visible.addAll(monitors.visible());
+            visible.addAll(action.visible());
+            return visible;
+        }
+    }
+
+    /** A workflow cut by this node stopping is not an error, nor is the cleanup that follows. */
+    public void testWorkflowCutByTheNodeStoppingIsNotAnError() {
+        Exception closed = new NodeClosedException((DiscoveryNode) null);
+        List<String> running = this.visibleWhenTheWorkflowFails(closed);
+        assertEquals(running.toString(), 4, running.size());
+        assertEquals("Failed workflow saving. Removing created monitors: monitor", running.get(0));
+        assertTrue(running.get(1), running.get(1).startsWith("Error deleting monitors: "));
+        assertEquals("Error deleting monitors", running.get(2));
+        assertTrue(running.get(3), running.get(3).startsWith("Error saving workflow: "));
+
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(List.of(), this.visibleWhenTheWorkflowFails(closed));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
+        }
+    }
+
+    /**
+     * Fails the workflow and the mappings requests of the update of a detector, and returns the lines
+     * logged at WARN or above.
+     */
+    @SuppressWarnings("unchecked")
+    private List<String> visibleWhenTheUpdateFails(Exception failure) {
+        Client client = mock(Client.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<?>>getArgument(2).onFailure(failure);
+                            return null;
+                        })
+                .when(client)
+                .execute(any(ActionType.class), any(), any(ActionListener.class));
+        TransportIndexDetectorAction action = this.createAction(client);
+        Detector detector = updateRequest().getDetector();
+        List<Exception> failures = new ArrayList<>();
+        ActionListener<List<IndexMonitorResponse>> listener =
+                ActionListener.wrap(r -> {}, failures::add);
+        try (CapturedLevels logs = new CapturedLevels(TransportIndexDetectorAction.class)) {
+            action.handleUpsertWorkflowFailure(
+                    failure,
+                    listener,
+                    detector,
+                    List.of(),
+                    WriteRequest.RefreshPolicy.IMMEDIATE,
+                    List.of());
+            action.new AsyncIndexDetectorsAction(null, null, updateRequest(), new CapturingListener())
+                    .resolveRuleFieldNamesAndUpsertMonitorFromQueries(
+                            List.of(), detector, "source", listener);
+            assertEquals("the caller still gets both failures", List.of(failure, failure), failures);
+            return logs.visible();
+        }
+    }
+
+    /** The update of a detector that already exists, cut by this node stopping, is not an error. */
+    public void testUpdateCutByTheNodeStoppingIsNotAnError() {
+        Exception closed = new NodeClosedException((DiscoveryNode) null);
+        assertEquals(
+                List.of(
+                        "Failed to update the workflow",
+                        "Failed to fetch mappings view response for log index source"),
+                this.visibleWhenTheUpdateFails(closed));
+
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(List.of(), this.visibleWhenTheUpdateFails(closed));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
         }
     }
 }
