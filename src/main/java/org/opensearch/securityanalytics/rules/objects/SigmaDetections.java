@@ -62,10 +62,17 @@ public class SigmaDetections {
                     SigmaValueError,
                     SigmaRegularExpressionError {
         List<String> conditionList = new ArrayList<>();
-        if (detectionMap.containsKey("condition") && detectionMap.get("condition") instanceof List) {
-            conditionList.addAll((List<String>) detectionMap.get("condition"));
-        } else if (detectionMap.containsKey("condition")) {
-            conditionList.add(detectionMap.get("condition").toString());
+        Object conditionObj = detectionMap.get("condition");
+        if (conditionObj instanceof List) {
+            for (Object item : (List<Object>) conditionObj) {
+                if (!(item instanceof String)) {
+                    throw new SigmaConditionError(
+                            "Sigma rule condition must be a string or a list of strings");
+                }
+                conditionList.add((String) item);
+            }
+        } else if (conditionObj != null) {
+            conditionList.add(conditionObj.toString());
         } else {
             throw new SigmaConditionError("Sigma rule must contain at least one condition");
         }
@@ -78,7 +85,7 @@ public class SigmaDetections {
         }
 
         String timeframe = null;
-        if (detectionMap.containsKey("timeframe")) {
+        if (detectionMap.get("timeframe") != null) {
             timeframe = detectionMap.get("timeframe").toString();
         }
 

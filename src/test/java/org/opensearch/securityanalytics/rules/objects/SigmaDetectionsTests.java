@@ -237,4 +237,51 @@ public class SigmaDetectionsTests extends OpenSearchTestCase {
                             || arg.getLeft().getMiddle().getValue() instanceof SigmaNumber);
         }
     }
+
+    private static Map<String, Object> load(String detection) {
+        return new Yaml(new SafeConstructor(new LoaderOptions())).load(detection);
+    }
+
+    public void testNullConditionIsReported() {
+        Map<String, Object> detectionsMap =
+                SigmaDetectionsTests.load("{\"sel\":{\"event.action\":\"x\"},\"condition\":null}");
+
+        SigmaConditionError e =
+                Assert.assertThrows(
+                        SigmaConditionError.class, () -> SigmaDetections.fromDict(detectionsMap));
+        Assert.assertEquals("Sigma rule must contain at least one condition", e.getMessage());
+    }
+
+    public void testNonStringConditionIsReported() {
+        Map<String, Object> detectionsMap =
+                SigmaDetectionsTests.load("{\"sel\":{\"event.action\":\"x\"},\"condition\":[5]}");
+
+        SigmaConditionError e =
+                Assert.assertThrows(
+                        SigmaConditionError.class, () -> SigmaDetections.fromDict(detectionsMap));
+        Assert.assertEquals(
+                "Sigma rule condition must be a string or a list of strings", e.getMessage());
+    }
+
+    public void testNullConditionItemIsReported() {
+        Map<String, Object> detectionsMap =
+                SigmaDetectionsTests.load("{\"sel\":{\"event.action\":\"x\"},\"condition\":[null]}");
+
+        SigmaConditionError e =
+                Assert.assertThrows(
+                        SigmaConditionError.class, () -> SigmaDetections.fromDict(detectionsMap));
+        Assert.assertEquals(
+                "Sigma rule condition must be a string or a list of strings", e.getMessage());
+    }
+
+    public void testNullTimeframeIsAbsent() throws SigmaError {
+        Map<String, Object> detectionsMap =
+                SigmaDetectionsTests.load(
+                        "{\"sel\":{\"event.action\":\"x\"},\"condition\":\"sel\",\"timeframe\":null}");
+
+        SigmaDetections detections = SigmaDetections.fromDict(detectionsMap);
+
+        Assert.assertNull(detections.getTimeframe());
+        Assert.assertEquals(List.of("sel"), detections.getCondition());
+    }
 }

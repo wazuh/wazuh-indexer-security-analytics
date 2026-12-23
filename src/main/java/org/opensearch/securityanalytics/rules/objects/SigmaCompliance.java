@@ -142,7 +142,11 @@ public class SigmaCompliance {
         }
         if (obj instanceof List) {
             List<String> result = new ArrayList<>();
-            for (Object o : (List<Object>) obj) result.add(o.toString());
+            for (Object o : (List<Object>) obj) {
+                if (o != null) {
+                    result.add(o.toString());
+                }
+            }
             return result;
         }
         return Collections.singletonList(obj.toString());
