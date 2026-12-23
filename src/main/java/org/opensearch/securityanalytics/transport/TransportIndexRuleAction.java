@@ -57,7 +57,6 @@ import org.opensearch.securityanalytics.model.Detector;
 import org.opensearch.securityanalytics.model.FieldMappingDoc;
 import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.rules.backend.OSQueryBackend;
-import org.opensearch.securityanalytics.rules.backend.QueryBackend;
 import org.opensearch.securityanalytics.rules.exceptions.CompositeSigmaErrors;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
 import org.opensearch.securityanalytics.rules.objects.SigmaRule;
@@ -260,13 +259,14 @@ public class TransportIndexRuleAction
                                     AsyncIndexRulesAction.this.onFailures(parsedRule.getErrors());
                                     return;
                                 }
-                                QueryBackend backend = new OSQueryBackend(fieldMappings, true);
+                                OSQueryBackend backend = new OSQueryBackend(fieldMappings, true);
                                 if (AsyncIndexRulesAction.this.request.getDocumentId() != null) {
                                     ruleId = UUID.randomUUID().toString();
                                 } else if (AsyncIndexRulesAction.this.request.getRuleId() != null) {
                                     ruleId = AsyncIndexRulesAction.this.request.getRuleId();
                                 }
                                 List<Object> queries = backend.convertRule(parsedRule);
+                                backend.checkRegexLength();
                                 Set<String> queryFieldNames = backend.getQueryFields().keySet();
                                 Rule ruleDoc =
                                         new Rule(

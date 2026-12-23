@@ -19,6 +19,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#455](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/455) | Fix a custom rule being accepted when its `\|re` pattern converts to a regexp too long for the detector's query index |
 | [#411](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/411) | Fix Sigma `\|re` patterns with a `-` at the end of a character class, such as `[ab-]`, being accepted and never matching |
 | [#448](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/448) | Fix Sigma `\|re` patterns with a backslash escape (`\.`, `\d`) or a `/` being accepted and never matching |
 | [#439](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/439) | Fix rule create and update answering 500 instead of 400 for a tag without a dot or a rule field that is null or of the wrong type |

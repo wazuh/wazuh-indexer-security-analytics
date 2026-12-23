@@ -28,7 +28,9 @@ import org.opensearch.securityanalytics.rules.condition.ConditionNOT;
 import org.opensearch.securityanalytics.rules.condition.ConditionOR;
 import org.opensearch.securityanalytics.rules.condition.ConditionValueExpression;
 import org.opensearch.securityanalytics.rules.condition.ConditionType;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaConditionError;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
+import org.opensearch.securityanalytics.rules.objects.SigmaRule;
 import org.opensearch.securityanalytics.rules.types.SigmaBool;
 import org.opensearch.securityanalytics.rules.types.SigmaCIDRExpression;
 import org.opensearch.securityanalytics.rules.types.SigmaCompareExpression;
@@ -93,6 +95,12 @@ public class OSQueryBackend extends QueryBackend {
 
     private String unboundReExpression;
 
+    /**
+     * Length of the longest regexp written into a query of the rule being converted; see {@link
+     * #checkRegexLength}.
+     */
+    private int longestRegexLength = 0;
+
     private int valExpCount;
 
     private String aggQuery;
@@ -149,6 +157,16 @@ public class OSQueryBackend extends QueryBackend {
         this.aggCountQuery = "{\"%s\":{\"terms\":{\"field\":\"%s\"}}}";
         this.bucketTriggerQuery = "{\"buckets_path\":{\"%s\":\"%s\"},\"parent_bucket_path\":\"%s\",\"script\":{\"source\":\"params.%s %s %s\",\"lang\":\"painless\"}}";
         this.bucketTriggerScript = "params.%s %s %s";
+    }
+
+    /**
+     * Converts a rule, measuring its regexps from scratch, so that {@link #checkRegexLength} checks
+     * this rule alone when the backend converts several.
+     */
+    @Override
+    public List<Object> convertRule(SigmaRule rule) throws SigmaValueError, SigmaConditionError {
+        this.longestRegexLength = 0;
+        return super.convertRule(rule);
     }
 
     @Override
@@ -355,9 +373,9 @@ public class OSQueryBackend extends QueryBackend {
         ruleQueryFields.put(field, Map.of("type", "text", "analyzer", "rule_analyzer"));
         String exprWithDeMorgansApplied = this.notToken + " " + this.reExpression;
         if (applyDeMorgans) {
-            return String.format(Locale.getDefault(), exprWithDeMorgansApplied, field, convertValueRe((SigmaRegularExpression) condition.getValue()));
+            return String.format(Locale.getDefault(), exprWithDeMorgansApplied, field, recordRegexLength(convertValueRe((SigmaRegularExpression) condition.getValue())));
         }
-        return String.format(Locale.getDefault(), this.reExpression, field, convertValueRe((SigmaRegularExpression) condition.getValue()));
+        return String.format(Locale.getDefault(), this.reExpression, field, recordRegexLength(convertValueRe((SigmaRegularExpression) condition.getValue())));
     }
 
     @Override
@@ -444,7 +462,7 @@ public class OSQueryBackend extends QueryBackend {
     @Override
     public Object convertConditionValRe(ConditionValueExpression condition, boolean applyDeMorgans) {
         String exprWithDeMorgansApplied = this.notToken + " " + "%s";
-        String conditionValStr = String.format(Locale.getDefault(), this.unboundReExpression, convertValueRe((SigmaRegularExpression) condition.getValue()));
+        String conditionValStr = String.format(Locale.getDefault(), this.unboundReExpression, recordRegexLength(convertValueRe((SigmaRegularExpression) condition.getValue())));
         if (applyDeMorgans) {
             conditionValStr = String.format(Locale.getDefault(), exprWithDeMorgansApplied, conditionValStr);
         }
@@ -674,6 +692,45 @@ public class OSQueryBackend extends QueryBackend {
             backslashes++;
         }
         return backslashes % 2 == 0;
+    }
+
+    /**
+     * Notes the length of a regexp this backend wrote into a query, for {@link #checkRegexLength}.
+     *
+     * @param regex the regexp as it goes between the slashes of the query.
+     * @return the same regexp.
+     */
+    private Object recordRegexLength(Object regex) {
+        this.longestRegexLength = Math.max(this.longestRegexLength, regex.toString().length());
+        return regex;
+    }
+
+    /**
+     * Refuses the rule this backend converted last when one of its regexps is too long to index.
+     *
+     * <p>{@link SigmaRegularExpression} limits a pattern as written to {@link
+     * SigmaRegularExpression#MAX_REGEX_LENGTH} characters, but the regexp in the query is longer: a
+     * space is written as {@code _ws_}, escaping adds backslashes, and an unanchored pattern is padded
+     * with {@code .*(} and {@code ).*}. OpenSearch checks that regexp against the {@code
+     * index.max_regex_length} of the index the query is stored in, which defaults to the same number.
+     * A detector's query index then refuses the query, and the rule stays listed in the detector
+     * without ever matching. A caller that stores the rule calls this after {@link #convertRule}, so
+     * that the rule is refused with the reason instead.
+     *
+     * <p>The conversion itself does not refuse the rule, so logtest and the bundled rule import, which
+     * convert with this backend too, behave as before.
+     *
+     * @throws SigmaValueError when a regexp of the rule converted last is longer than the limit.
+     */
+    public void checkRegexLength() throws SigmaValueError {
+        if (this.longestRegexLength > SigmaRegularExpression.MAX_REGEX_LENGTH) {
+            throw new SigmaValueError(
+                    String.format(
+                            Locale.ROOT,
+                            "Regular expression is %d characters long once converted to a query, more than the %d allowed",
+                            this.longestRegexLength,
+                            SigmaRegularExpression.MAX_REGEX_LENGTH));
+        }
     }
 
     private Object convertValueCidr(SigmaCIDRExpression ip) {

@@ -38,7 +38,6 @@ import org.opensearch.securityanalytics.logtype.LogTypeService;
 import org.opensearch.securityanalytics.model.FieldMappingDoc;
 import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.rules.backend.OSQueryBackend;
-import org.opensearch.securityanalytics.rules.backend.QueryBackend;
 import org.opensearch.securityanalytics.rules.exceptions.CompositeSigmaErrors;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
 import org.opensearch.securityanalytics.rules.objects.SigmaRule;
@@ -223,8 +222,9 @@ public class WTransportIndexRuleAction
                 // Single-pass conversion to get both queries and field names. A conversion failure
                 // is reported to the caller rather than indexing a rule with no queries, which
                 // would show up as enabled while detecting nothing.
-                QueryBackend backend = new OSQueryBackend(Collections.emptyMap(), false);
+                OSQueryBackend backend = new OSQueryBackend(Collections.emptyMap(), false);
                 List<Object> queries = backend.convertRule(parsedRule);
+                backend.checkRegexLength();
                 Set<String> queryFieldNames = backend.getQueryFields().keySet();
 
                 // Build identity mappings (field -> field) from discovered fields

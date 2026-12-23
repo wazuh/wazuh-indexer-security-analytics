@@ -18,7 +18,9 @@ package org.opensearch.securityanalytics.rules.backend;
 
 import org.opensearch.securityanalytics.rules.exceptions.CompositeSigmaErrors;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
+import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
 import org.opensearch.securityanalytics.rules.objects.SigmaRule;
+import org.opensearch.securityanalytics.rules.types.SigmaRegularExpression;
 import org.opensearch.test.OpenSearchTestCase;
 import org.junit.Assert;
 
@@ -1880,6 +1882,145 @@ public class QueryBackendTests extends OpenSearchTestCase {
         Assert.assertEquals("mappedA: /.*/", firstQuery("fieldA1|re: '^'"));
     }
 
+    /**
+     * The padding an unanchored pattern gets counts toward the query index's {@code
+     * index.max_regex_length}: a pattern six characters under the limit converts to a regexp exactly
+     * at it, and is accepted.
+     */
+    public void testRegexPaddedToTheLimitIsAccepted()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 6);
+        Assert.assertEquals(
+                "mappedA: /.*(" + pattern + ").*/", storedQuery("fieldA1|re: '" + pattern + "'", "sel"));
+    }
+
+    /**
+     * One character more is accepted as written, but its regexp would be refused by a detector's
+     * query index, leaving the rule in the detector without ever matching. The rule is refused
+     * instead.
+     */
+    public void testRegexPaddedPastTheLimitIsRefused() {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        assertRegexTooLong(
+                SigmaRegularExpression.MAX_REGEX_LENGTH + 1, "fieldA1|re: '" + pattern + "'", "sel");
+    }
+
+    /**
+     * Converting alone does not refuse the rule, so logtest and the bundled rule import, which
+     * convert with the same backend, behave as before.
+     */
+    public void testRegexPastTheLimitStillConverts()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        Assert.assertEquals(
+                "mappedA: /.*(" + pattern + ").*/", firstQuery("fieldA1|re: '" + pattern + "'"));
+    }
+
+    /** A pattern anchored at both ends is not padded, so its regexp is no longer than the pattern. */
+    public void testRegexAnchoredAtBothEndsIsNotPadded()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        String body = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 2);
+        Assert.assertEquals(
+                "mappedA: /" + body + "/", storedQuery("fieldA1|re: '^" + body + "$'", "sel"));
+    }
+
+    /** The backslash escaping adds to the regexp's length, and the limit is checked after it. */
+    public void testRegexLengthCountsEscaping() {
+        // Ten double quotes, each escaped with a backslash: six under the limit as written, ten more
+        // once escaped and six more once padded.
+        String pattern = "\"".repeat(10) + "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 16);
+        assertRegexTooLong(
+                SigmaRegularExpression.MAX_REGEX_LENGTH + 10, "fieldA1|re: '" + pattern + "'", "sel");
+    }
+
+    /** A space reaches the query as the {@code _ws_} placeholder, three characters longer. */
+    public void testRegexLengthCountsWhitespace() {
+        // Two spaces: six under the limit as written, six more as _ws_ and six more once padded.
+        String pattern = "a b c" + "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 11);
+        assertRegexTooLong(
+                SigmaRegularExpression.MAX_REGEX_LENGTH + 6, "fieldA1|re: '" + pattern + "'", "sel");
+    }
+
+    /** A regexp with no field is checked the same way. */
+    public void testUnboundRegexPastTheLimitIsRefused() {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        assertRegexTooLong(SigmaRegularExpression.MAX_REGEX_LENGTH + 1, "\"|re\": " + pattern, "sel");
+    }
+
+    /** A negated selection is checked the same way. */
+    public void testNegatedRegexPastTheLimitIsRefused() {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        assertRegexTooLong(
+                SigmaRegularExpression.MAX_REGEX_LENGTH + 1, "fieldA1|re: '" + pattern + "'", "not sel");
+    }
+
+    /**
+     * A backend that converts several rules checks each one on its own: once a rule is refused, the
+     * next one is accepted when its own regexps fit.
+     */
+    public void testRegexLengthIsCheckedPerRule()
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend backend = testBackend();
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        backend.convertRule(
+                SigmaRule.fromYaml(
+                        ruleWith(
+                                "                sel:\n"
+                                        + "                    fieldA1|re: '"
+                                        + pattern
+                                        + "'\n",
+                                "sel"),
+                        false));
+        Assert.assertThrows(SigmaValueError.class, backend::checkRegexLength);
+        backend.convertRule(
+                SigmaRule.fromYaml(
+                        ruleWith("                sel:\n" + "                    fieldA1|re: 'b'\n", "sel"),
+                        false));
+        backend.checkRegexLength();
+    }
+
+    /**
+     * The longest regexp of a rule is checked, not the last one: a value too long once converted is
+     * refused when a short one follows it.
+     */
+    public void testRegexListWithALongValueFirstIsRefused() {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH - 5);
+        assertRegexTooLong(
+                SigmaRegularExpression.MAX_REGEX_LENGTH + 1,
+                "fieldA1|re:\n"
+                        + "                        - '"
+                        + pattern
+                        + "'\n"
+                        + "                        - 'b'",
+                "sel");
+    }
+
+    /**
+     * {@code contains} wraps the pattern in {@code .*} after its length as written was checked, so a
+     * pattern exactly at the limit as written is ten characters over it once converted.
+     */
+    public void testRegexContainsPastTheLimitIsRefused() {
+        String pattern = "a".repeat(SigmaRegularExpression.MAX_REGEX_LENGTH);
+        assertRegexTooLong(
+                SigmaRegularExpression.MAX_REGEX_LENGTH + 10,
+                "fieldA1|re|contains: '" + pattern + "'",
+                "sel");
+    }
+
+    /** Asserts that a one-selection rule is refused for a regexp of {@code length} characters. */
+    private void assertRegexTooLong(int length, String selection, String condition) {
+        SigmaValueError e =
+                Assert.assertThrows(SigmaValueError.class, () -> storedQuery(selection, condition));
+        Assert.assertTrue(
+                e.getMessage(),
+                e.getMessage()
+                        .contains(
+                                length
+                                        + " characters long once converted to a query, more than the "
+                                        + SigmaRegularExpression.MAX_REGEX_LENGTH
+                                        + " allowed"));
+    }
+
     /** De Morgan's rewrite of a comparison negates the range clause, not a bare token sequence. */
     public void testConvertCompareNot() throws IOException, SigmaError, CompositeSigmaErrors {
         OSQueryBackend queryBackend = testBackend();
@@ -1923,6 +2064,27 @@ public class QueryBackendTests extends OpenSearchTestCase {
                                 false))
                 .get(0)
                 .toString();
+    }
+
+    /**
+     * Compiles a one-selection rule as the rule APIs do before storing it, regexp length check
+     * included, and returns its single query.
+     */
+    private String storedQuery(String selection, String condition)
+            throws IOException, SigmaError, CompositeSigmaErrors {
+        OSQueryBackend backend = testBackend();
+        String query =
+                backend
+                        .convertRule(
+                                SigmaRule.fromYaml(
+                                        ruleWith(
+                                                "                sel:\n" + "                    " + selection + "\n",
+                                                condition),
+                                        false))
+                        .get(0)
+                        .toString();
+        backend.checkRegexLength();
+        return query;
     }
 
     /** Wraps a detection block and its condition in the boilerplate every rule needs. */
