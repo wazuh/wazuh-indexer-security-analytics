@@ -38,9 +38,8 @@ public class SigmaRegularExpression implements SigmaType {
     /**
      * Most opening parentheses accepted in one pattern. Lucene parses a group by recursion, and a few
      * hundred nested groups overflow a 1 MiB thread stack, which halts the node. Every {@code (} is
-     * counted, escaped or not, because the backend doubles backslashes on the way to Lucene, so an
-     * escaped parenthesis in the Sigma pattern can arrive at Lucene as a group. The count is then a
-     * bound on the nesting depth however the pattern is read. The bundled Sigma rules use at most 4.
+     * counted, escaped or not, so the count is a bound on the nesting depth however the pattern is
+     * read. The bundled Sigma rules use at most 4.
      */
     public static final int MAX_REGEX_PARENTHESES = 32;
 

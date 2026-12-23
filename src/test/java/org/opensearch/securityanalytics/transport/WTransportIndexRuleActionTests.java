@@ -43,8 +43,11 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import com.wazuh.securityanalytics.action.WIndexRuleRequest;
 import com.wazuh.securityanalytics.action.WIndexRuleResponse;
@@ -106,7 +109,7 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
     }
 
     private OpenSearchException failureWithDetection(String detection) {
-        String rule =
+        return this.failureWithRule(
                 "title: refused rule\n"
                         + "id: 7d3c2b1a-4e5f-4a6b-9c8d-1e2f3a4b5c6d\n"
                         + "status: test\n"
@@ -114,7 +117,10 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
                         + "logsource:\n"
                         + "  product: test\n"
                         + "detection:\n"
-                        + detection;
+                        + detection);
+    }
+
+    private OpenSearchException failureWithRule(String rule) {
         WIndexRuleRequest request =
                 new WIndexRuleRequest(
                         "rule-id",
@@ -261,5 +267,65 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
 
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(e.getMessage(), e.getMessage().contains("[event.code (keyword)]"));
+    }
+
+    /**
+     * A rule body shaped like the ones the Content Manager sends, with {@code field} set to the raw
+     * JSON {@code value}.
+     */
+    private static String ruleWith(String field, String value) {
+        Map<String, String> rule = new LinkedHashMap<>();
+        rule.put("id", "\"7d3c2b1a-4e5f-4a6b-9c8d-1e2f3a4b5c6d\"");
+        rule.put("metadata", "{\"title\":\"refused rule\"}");
+        rule.put("status", "\"test\"");
+        rule.put("level", "\"low\"");
+        rule.put("tags", "[\"qa.alpha\"]");
+        rule.put("logsource", "{\"product\":\"test\"}");
+        rule.put("detection", "{\"condition\":\"sel\",\"sel\":{\"event.action\":\"login\"}}");
+        rule.put(field, value);
+        return rule.entrySet().stream()
+                .map(entry -> "\"" + entry.getKey() + "\":" + entry.getValue())
+                .collect(Collectors.joining(",", "{", "}"));
+    }
+
+    private void assertBadRequest(String field, String value, String message) {
+        OpenSearchException e =
+                this.failureWithRule(WTransportIndexRuleActionTests.ruleWith(field, value));
+
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains(message));
+    }
+
+    public void testTagWithoutDotAnswersBadRequest() {
+        this.assertBadRequest(
+                "tags", "[\"qa-nodot\"]", "Sigma tag 'qa-nodot' must be a dotted namespace.name pair");
+    }
+
+    public void testEmptyTagAnswersBadRequest() {
+        this.assertBadRequest("tags", "[\"\"]", "Sigma tag '' must be a dotted namespace.name pair");
+    }
+
+    public void testTagsNotAListAnswersBadRequest() {
+        this.assertBadRequest("tags", "\"qa.alpha\"", "Sigma rule tags must be a list of strings");
+    }
+
+    public void testNonStringTagAnswersBadRequest() {
+        this.assertBadRequest("tags", "[5]", "Sigma rule tags must be a list of strings");
+    }
+
+    public void testNullLevelAnswersBadRequest() {
+        this.assertBadRequest("level", "null", "Sigma rule level cannot be null");
+    }
+
+    public void testNullStatusAnswersBadRequest() {
+        this.assertBadRequest("status", "null", "Sigma rule status cannot be null");
+    }
+
+    public void testDetectionNotAnObjectAnswersBadRequest() {
+        this.assertBadRequest("detection", "\"x\"", "Sigma rule detection must be an object");
+    }
+
+    public void testNullDetectionAnswersBadRequest() {
+        this.assertBadRequest("detection", "null", "Sigma rule must have a detection definitions");
     }
 }
