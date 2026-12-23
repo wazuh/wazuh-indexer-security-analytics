@@ -4,6 +4,7 @@
  */
 package org.opensearch.securityanalytics.util;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.SetOnce;
@@ -67,7 +68,7 @@ public class MonitorService {
             }
             @Override
             public void onFailure(Exception e) {
-                log.error("Error deleting monitors", e.getSuppressed());
+                log.log(NodeShutdown.levelFor(Level.ERROR), "Error deleting monitors", e.getSuppressed());
                 listener.onFailure(e);
             }
         }, monitorIds.size());

@@ -16,6 +16,7 @@
  */
 package org.opensearch.securityanalytics.transport;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRunnable;
@@ -41,6 +42,7 @@ import org.opensearch.securityanalytics.rules.backend.OSQueryBackend;
 import org.opensearch.securityanalytics.rules.exceptions.CompositeSigmaErrors;
 import org.opensearch.securityanalytics.rules.exceptions.SigmaError;
 import org.opensearch.securityanalytics.rules.objects.SigmaRule;
+import org.opensearch.securityanalytics.util.NodeShutdown;
 import org.opensearch.securityanalytics.util.RuleDetectorSync;
 import org.opensearch.securityanalytics.util.RuleIndices;
 import org.opensearch.securityanalytics.util.SecurityAnalyticsException;
@@ -328,7 +330,11 @@ public class WTransportIndexRuleAction
                                                 AsyncIndexRule.this.cascadeThenComplete(rule, wasEnabled, indexResponse);
                                             },
                                             e -> {
-                                                log.error("Failed to update field mappings for rule: {}", rule.getId(), e);
+                                                log.log(
+                                                        NodeShutdown.levelFor(Level.ERROR),
+                                                        "Failed to update field mappings for rule: {}",
+                                                        rule.getId(),
+                                                        e);
                                                 // Still consider the rule indexed successfully
                                                 AsyncIndexRule.this.cascadeThenComplete(rule, wasEnabled, indexResponse);
                                             }));

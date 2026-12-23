@@ -16,6 +16,7 @@
  */
 package org.opensearch.securityanalytics.logtype;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
@@ -56,6 +57,7 @@ import org.opensearch.securityanalytics.model.CustomLogType;
 import org.opensearch.securityanalytics.model.FieldMappingDoc;
 import org.opensearch.securityanalytics.model.LogType;
 import org.opensearch.securityanalytics.util.IndexUtils;
+import org.opensearch.securityanalytics.util.NodeShutdown;
 import org.opensearch.securityanalytics.util.SecurityAnalyticsException;
 import org.opensearch.transport.client.Client;
 
@@ -494,8 +496,10 @@ public class LogTypeService {
                                             listener,
                                             (l, r) -> {
                                                 if (r.hasFailures()) {
-                                                    logger.error(
-                                                            "FieldMappingDoc Bulk Index had failures: ", r.buildFailureMessage());
+                                                    logger.log(
+                                                            NodeShutdown.levelFor(Level.ERROR),
+                                                            "FieldMappingDoc Bulk Index had failures: {}",
+                                                            r.buildFailureMessage());
                                                     listener.onFailure(new IllegalStateException(r.buildFailureMessage()));
                                                 } else {
                                                     logger.info(

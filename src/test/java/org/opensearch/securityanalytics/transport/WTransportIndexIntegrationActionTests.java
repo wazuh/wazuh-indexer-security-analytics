@@ -24,6 +24,7 @@ import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.Preference;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
@@ -32,6 +33,7 @@ import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -39,6 +41,9 @@ import org.opensearch.securityanalytics.action.IndexCustomLogTypeAction;
 import org.opensearch.securityanalytics.action.IndexCustomLogTypeRequest;
 import org.opensearch.securityanalytics.action.IndexCustomLogTypeResponse;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
+import org.opensearch.securityanalytics.util.CapturedLevels;
+import org.opensearch.securityanalytics.util.NodeShutdown;
+import org.opensearch.securityanalytics.util.NodeShutdownTests;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.RemoteTransportException;
@@ -449,6 +454,39 @@ public class WTransportIndexIntegrationActionTests extends OpenSearchTestCase {
             assertEquals(WTransportIndexIntegrationActionTests.INTEGRATION_ID, sent.id());
             assertNull(outcome.failure.get());
             assertNotNull(outcome.response.get());
+        }
+    }
+
+    /** Indexes a standard integration that fails, and returns the lines logged at WARN or above. */
+    private static List<String> visibleWhenTheIndexingFails(Exception failure) {
+        FakeClient fake = new FakeClient(null, null, null);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<IndexResponse>>getArgument(1).onFailure(failure);
+                            return null;
+                        })
+                .when(fake.client)
+                .index(any(IndexRequest.class), any());
+        try (CapturedLevels logs = new CapturedLevels(WTransportIndexIntegrationAction.class)) {
+            Outcome outcome =
+                    WTransportIndexIntegrationActionTests.run(fake, "standard", RestRequest.Method.POST);
+            assertSame("the caller still gets the failure", failure, outcome.failure.get());
+            return logs.visible();
+        }
+    }
+
+    /** An integration of the synchronization cut by this node stopping is not an error. */
+    public void testStandardIntegrationCutByTheNodeStopping() {
+        Exception closed = new NodeClosedException((DiscoveryNode) null);
+        assertEquals(
+                List.of("Error indexing Wazuh integration: "),
+                WTransportIndexIntegrationActionTests.visibleWhenTheIndexingFails(closed));
+        NodeShutdownTests.stopNode();
+        try {
+            assertEquals(
+                    List.of(), WTransportIndexIntegrationActionTests.visibleWhenTheIndexingFails(closed));
+        } finally {
+            NodeShutdown.watch(NodeShutdownTests.idleComponent());
         }
     }
 }

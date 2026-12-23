@@ -16,18 +16,40 @@
  */
 package org.opensearch.securityanalytics.transport;
 
+import org.opensearch.action.search.SearchPhaseExecutionException;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.search.ShardSearchFailure;
+import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.WriteRequest;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
+import org.opensearch.node.NodeClosedException;
 import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.transport.WTransportIndexDetectorAction.RuleClassificationResult;
 import org.opensearch.securityanalytics.transport.WTransportIndexDetectorAction.RuleHit;
+import org.opensearch.securityanalytics.util.CapturedLevels;
+import org.opensearch.securityanalytics.util.NodeShutdown;
+import org.opensearch.securityanalytics.util.NodeShutdownTests;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.TransportService;
+import org.opensearch.transport.client.Client;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+
+import com.wazuh.securityanalytics.action.WIndexDetectorRequest;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 public class WTransportIndexDetectorActionTests extends OpenSearchTestCase {
 
@@ -280,5 +302,65 @@ public class WTransportIndexDetectorActionTests extends OpenSearchTestCase {
         String query = WTransportIndexDetectorAction.integrationQuery("integration-id").toString();
 
         assertFalse(query.contains("title"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Failed queries
+    // -----------------------------------------------------------------------
+
+    /**
+     * Requests a detector over a client whose searches fail, and returns how it was logged at WARN or above.
+     *
+     * @param detectorId the integration id, or {@code null} to go straight to the rules query
+     */
+    private static List<String> errorsWhenTheSearchFails(String detectorId, Exception failure) {
+        Client client = mock(Client.class);
+        doAnswer(
+                        invocation -> {
+                            invocation.<ActionListener<SearchResponse>>getArgument(1).onFailure(failure);
+                            return null;
+                        })
+                .when(client)
+                .search(any(SearchRequest.class), any());
+        WTransportIndexDetectorAction action =
+                new WTransportIndexDetectorAction(
+                        mock(TransportService.class), client, new ActionFilters(Collections.emptySet()));
+        AtomicReference<Exception> received = new AtomicReference<>();
+        try (CapturedLevels logs = new CapturedLevels(WTransportIndexDetectorAction.class)) {
+            action.doExecute(
+                    null,
+                    new WIndexDetectorRequest(
+                            detectorId,
+                            "test",
+                            "test",
+                            List.of("rule-1"),
+                            WriteRequest.RefreshPolicy.IMMEDIATE,
+                            List.of("source"),
+                            1,
+                            true),
+                    ActionListener.wrap(r -> fail("the request must fail"), received::set));
+            assertSame("the failure must reach the caller", failure, received.get());
+            // Without an integration id, the action also warns about that, whatever the node does.
+            return logs.visible().stream().filter(line -> line.startsWith("Failed")).toList();
+        }
+    }
+
+    /** A query cut by this node stopping is not an error, but the caller still gets the failure. */
+    public void testQueryCutByTheNodeStoppingIsNotAnError() {
+        Exception closed =
+                new SearchPhaseExecutionException(
+                        "query",
+                        "all shards failed",
+                        new NodeClosedException((DiscoveryNode) null),
+                        ShardSearchFailure.EMPTY_ARRAY);
+        for (String detectorId : new String[] {"integration-1", null}) {
+            assertEquals(1, errorsWhenTheSearchFails(detectorId, closed).size());
+            NodeShutdownTests.stopNode();
+            try {
+                assertEquals(List.of(), errorsWhenTheSearchFails(detectorId, closed));
+            } finally {
+                NodeShutdown.watch(NodeShutdownTests.idleComponent());
+            }
+        }
     }
 }

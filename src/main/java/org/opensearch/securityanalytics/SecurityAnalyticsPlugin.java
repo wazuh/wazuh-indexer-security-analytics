@@ -152,6 +152,7 @@ import org.opensearch.securityanalytics.util.CorrelationIndices;
 import org.opensearch.securityanalytics.util.CorrelationRuleIndices;
 import org.opensearch.securityanalytics.util.CustomLogTypeIndices;
 import org.opensearch.securityanalytics.util.DetectorIndices;
+import org.opensearch.securityanalytics.util.NodeShutdown;
 import org.opensearch.securityanalytics.util.RuleIndices;
 import org.opensearch.securityanalytics.util.RuleTopicIndices;
 import org.opensearch.threadpool.ThreadPool;
@@ -272,6 +273,7 @@ public class SecurityAnalyticsPlugin extends Plugin
         this.client = client;
         this.threadPool = threadPool;
         this.clusterService = clusterService;
+        NodeShutdown.watch(clusterService);
         this.builtinLogTypeLoader = new BuiltinLogTypeLoader();
         this.logTypeService =
                 new LogTypeService(client, clusterService, xContentRegistry, this.builtinLogTypeLoader);

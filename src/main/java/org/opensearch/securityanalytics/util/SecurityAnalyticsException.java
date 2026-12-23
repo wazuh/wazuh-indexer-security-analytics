@@ -16,6 +16,7 @@
  */
 package org.opensearch.securityanalytics.util;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchException;
@@ -72,7 +73,12 @@ public class SecurityAnalyticsException extends OpenSearchException {
                 return SecurityAnalyticsException.wrap(e);
             }
         } else {
-            log.error("Security Analytics error [{}]: {}", ex.getClass().getName(), ex.getMessage(), ex);
+            log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    "Security Analytics error [{}]: {}",
+                    ex.getClass().getName(),
+                    ex.getMessage(),
+                    ex);
 
             String friendlyMsg = "Unknown error";
             RestStatus status = RestStatus.INTERNAL_SERVER_ERROR;
@@ -86,7 +92,7 @@ public class SecurityAnalyticsException extends OpenSearchException {
     }
 
     public static OpenSearchException wrap(OpenSearchException ex) {
-        log.error("Security Analytics error:", ex);
+        log.log(NodeShutdown.levelFor(Level.ERROR), "Security Analytics error:", ex);
 
         String friendlyMsg = "Unknown error";
         RestStatus status = ex.status();
