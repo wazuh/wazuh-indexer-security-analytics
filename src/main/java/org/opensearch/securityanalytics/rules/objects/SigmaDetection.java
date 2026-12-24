@@ -1,6 +1,18 @@
 /*
- * Copyright OpenSearch Contributors
- * SPDX-License-Identifier: Apache-2.0
+ * Copyright (C) 2026, Wazuh Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 package org.opensearch.securityanalytics.rules.objects;
 
@@ -28,17 +40,19 @@ public class SigmaDetection {
 
     private Either<ConditionItem, SigmaDetection> parent;
 
-    public SigmaDetection(List<Either<SigmaDetectionItem, SigmaDetection>> detectionItems,
-                          Either<Class<ConditionAND>, Class<ConditionOR>> itemLinking) throws SigmaDetectionError {
+    public SigmaDetection(
+            List<Either<SigmaDetectionItem, SigmaDetection>> detectionItems,
+            Either<Class<ConditionAND>, Class<ConditionOR>> itemLinking)
+            throws SigmaDetectionError {
         this.detectionItems = detectionItems;
-        this.itemLinking = itemLinking == null? Either.left(ConditionAND.class): itemLinking;
+        this.itemLinking = itemLinking == null ? Either.left(ConditionAND.class) : itemLinking;
 
         if (this.detectionItems.size() == 0) {
             throw new SigmaDetectionError("Detection is empty");
         }
 
         List<Class<?>> typeSet = new ArrayList<>();
-        for (Either<SigmaDetectionItem, SigmaDetection> detectionItem: detectionItems) {
+        for (Either<SigmaDetectionItem, SigmaDetection> detectionItem : detectionItems) {
             if (detectionItem.isLeft()) {
                 typeSet.add(SigmaDetectionItem.class);
             }
@@ -55,31 +69,41 @@ public class SigmaDetection {
     }
 
     @SuppressWarnings("unchecked")
-    protected static SigmaDetection fromDefinition(Object definition) throws SigmaModifierError, SigmaDetectionError, SigmaValueError, SigmaRegularExpressionError {
+    protected static SigmaDetection fromDefinition(Object definition)
+            throws SigmaModifierError, SigmaDetectionError, SigmaValueError, SigmaRegularExpressionError {
         List<Either<SigmaDetectionItem, SigmaDetection>> detectionItems = new ArrayList<>();
         if (definition instanceof Map) {
-            for (Map.Entry<String, Object> defEntry: ((Map<String, Object>) definition).entrySet()) {
+            for (Map.Entry<String, Object> defEntry : ((Map<String, Object>) definition).entrySet()) {
                 Object val = defEntry.getValue();
 
                 if (val == null) {
-                    detectionItems.add(Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(),
-                            Either.left(null))));
+                    detectionItems.add(
+                            Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.left(null))));
                 } else if (val instanceof Integer) {
-                    detectionItems.add(Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(),
-                            Either.left((Integer) val))));
+                    detectionItems.add(
+                            Either.left(
+                                    SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.left((Integer) val))));
                 } else if (val instanceof Float) {
-                    detectionItems.add(Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(),
-                            Either.left((Float) val))));
+                    detectionItems.add(
+                            Either.left(
+                                    SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.left((Float) val))));
                 } else if (val instanceof String) {
-                    detectionItems.add(Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(),
-                            Either.left(val.toString()))));
+                    detectionItems.add(
+                            Either.left(
+                                    SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.left(val.toString()))));
                 } else if (val instanceof Boolean) {
-                    detectionItems.add(Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(),
-                            Either.left((Boolean) val))));
+                    detectionItems.add(
+                            Either.left(
+                                    SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.left((Boolean) val))));
                 } else if (val instanceof List) {
                     SigmaDetectionItem item =
-                    SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.right(((List<Object>) val)));
+                            SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.right(((List<Object>) val)));
                     detectionItems.add(Either.left(item));
+                } else {
+                    // A value no Sigma type holds, such as 3000000000 (a Long) or 1.5 (a Double):
+                    // refused, as skipping it would leave the selection matching more than it says.
+                    detectionItems.add(
+                            Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.left(val))));
                 }
             }
             return new SigmaDetection(detectionItems, null);
@@ -90,7 +114,7 @@ public class SigmaDetection {
             List<Object> definitionList = (List<Object>) definition;
 
             boolean isItem = true;
-            for (Object definitionElem: definitionList) {
+            for (Object definitionElem : definitionList) {
                 if (!(definitionElem instanceof String) && !(definitionElem instanceof Integer)) {
                     detectionItems.add(Either.right(SigmaDetection.fromDefinition(definitionElem)));
                     isItem = false;
@@ -106,14 +130,25 @@ public class SigmaDetection {
         throw new SigmaValueError("Unexpected Values");
     }
 
-    public AnyOneOf<ConditionItem, ConditionFieldEqualsValueExpression, ConditionValueExpression> postProcess(SigmaDetections detections, Object parent) throws SigmaConditionError {
-        this.parent = parent instanceof ConditionItem? Either.left((ConditionItem) parent): Either.right((SigmaDetection)parent);
+    public AnyOneOf<ConditionItem, ConditionFieldEqualsValueExpression, ConditionValueExpression>
+            postProcess(SigmaDetections detections, Object parent) throws SigmaConditionError {
+        this.parent =
+                parent instanceof ConditionItem
+                        ? Either.left((ConditionItem) parent)
+                        : Either.right((SigmaDetection) parent);
 
-        List<Either<AnyOneOf<ConditionItem, ConditionFieldEqualsValueExpression, ConditionValueExpression>, String>> valueExpressions = new ArrayList<>();
-        for (Either<SigmaDetectionItem, SigmaDetection> detectionItem: this.detectionItems) {
+        List<
+                        Either<
+                                AnyOneOf<
+                                        ConditionItem, ConditionFieldEqualsValueExpression, ConditionValueExpression>,
+                                String>>
+                valueExpressions = new ArrayList<>();
+        for (Either<SigmaDetectionItem, SigmaDetection> detectionItem : this.detectionItems) {
             if (detectionItem.isLeft()) {
-                Either<Either<ConditionAND, ConditionOR>, Either<ConditionFieldEqualsValueExpression, ConditionValueExpression>> item =
-                    detectionItem.getLeft().postProcess(detections, this);
+                Either<
+                                Either<ConditionAND, ConditionOR>,
+                                Either<ConditionFieldEqualsValueExpression, ConditionValueExpression>>
+                        item = detectionItem.getLeft().postProcess(detections, this);
 
                 if (item.isLeft() && item.getLeft().isLeft()) {
                     valueExpressions.add(Either.left(AnyOneOf.leftVal(item.getLeft().getLeft())));
@@ -125,8 +160,8 @@ public class SigmaDetection {
                     valueExpressions.add(Either.left(AnyOneOf.rightVal(item.get().get())));
                 }
             } else if (detectionItem.isRight()) {
-                AnyOneOf<ConditionItem, ConditionFieldEqualsValueExpression, ConditionValueExpression> item =
-                        detectionItem.get().postProcess(detections, this);
+                AnyOneOf<ConditionItem, ConditionFieldEqualsValueExpression, ConditionValueExpression>
+                        item = detectionItem.get().postProcess(detections, this);
                 valueExpressions.add(Either.left(item));
             }
         }

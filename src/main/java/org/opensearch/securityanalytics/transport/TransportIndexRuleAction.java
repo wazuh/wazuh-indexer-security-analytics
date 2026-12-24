@@ -268,6 +268,13 @@ public class TransportIndexRuleAction
                                 }
                                 List<Object> queries = backend.convertRule(parsedRule);
                                 Set<String> queryFieldNames = backend.getQueryFields().keySet();
+                                // A query a detector cannot store or parse would leave the rule out
+                                // of every detector that uses it, with only an error in the log.
+                                WTransportValidateRuleAction.requireAllUsable(
+                                        queries,
+                                        queryFieldNames,
+                                        WTransportValidateRuleAction.queryLimits(
+                                                TransportIndexRuleAction.this.clusterService));
                                 Rule ruleDoc =
                                         new Rule(
                                                 ruleId,
@@ -286,6 +293,8 @@ public class TransportIndexRuleAction
                                 CompositeSigmaErrors errors = new CompositeSigmaErrors();
                                 errors.addError(e);
                                 AsyncIndexRulesAction.this.onFailures(errors);
+                            } catch (SecurityAnalyticsException e) {
+                                AsyncIndexRulesAction.this.onFailures(e);
                             } catch (IOException | CompositeSigmaErrors e) {
                                 AsyncIndexRulesAction.this.onFailures(e);
                             }
@@ -300,6 +309,11 @@ public class TransportIndexRuleAction
 
         void indexRule(Rule rule, Map<String, String> ruleFieldMappings) throws IOException {
             if (this.request.getMethod() == RestRequest.Method.PUT) {
+                // The caller rebuilds the detectors itself, once for all the rules it changed.
+                if (this.request.isSkipDetectorRebuild()) {
+                    this.updateRule(rule, ruleFieldMappings, List.of());
+                    return;
+                }
                 if (TransportIndexRuleAction.this.detectorIndices.detectorIndexExists()) {
                     this.searchDetectors(
                             this.request.getRuleId(),

@@ -32,13 +32,19 @@ import org.opensearch.securityanalytics.TestHelpers;
 import org.opensearch.securityanalytics.action.IndexDetectorRequest;
 import org.opensearch.securityanalytics.action.IndexDetectorResponse;
 import org.opensearch.securityanalytics.model.Detector;
+import org.opensearch.securityanalytics.model.DetectorInput;
+import org.opensearch.securityanalytics.model.DetectorRule;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.client.Client;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -88,6 +94,10 @@ public class RuleDetectorSyncTests extends OpenSearchTestCase {
     }
 
     private void rebuild(Detector detector, String ruleId, Runnable onDone) {
+        this.rebuild(detector, ruleId, failure -> onDone.run());
+    }
+
+    private void rebuild(Detector detector, String ruleId, Consumer<Exception> onDone) {
         RuleDetectorSync.rebuildOneAtATime(
                 this.client, detector, WriteRequest.RefreshPolicy.IMMEDIATE, ruleId, onDone);
     }
@@ -106,6 +116,31 @@ public class RuleDetectorSyncTests extends OpenSearchTestCase {
 
         assertTrue(q instanceof NestedQueryBuilder);
         assertEquals("detector.inputs.detector_input.custom_rules", ((NestedQueryBuilder) q).path());
+    }
+
+    private static Detector detector(List<String> customRules, List<String> prePackagedRules) {
+        return TestHelpers.randomDetectorWithInputs(
+                List.of(
+                        new DetectorInput(
+                                "input",
+                                List.of("wazuh-events-v5-applications"),
+                                customRules.stream().map(DetectorRule::new).collect(Collectors.toList()),
+                                prePackagedRules.stream().map(DetectorRule::new).collect(Collectors.toList()))));
+    }
+
+    public void testReferencesAnyRule_matchesCustomAndPrePackagedIdsExactly() {
+        Set<String> ruleIds = Set.of("26a8d32e-0838-5589-948c-501b5a301cf5");
+
+        assertTrue(
+                RuleDetectorSync.referencesAnyRule(
+                        detector(List.of(), List.of("26a8d32e-0838-5589-948c-501b5a301cf5")), ruleIds));
+        assertTrue(
+                RuleDetectorSync.referencesAnyRule(
+                        detector(List.of("26a8d32e-0838-5589-948c-501b5a301cf5"), List.of()), ruleIds));
+        // An id that shares parts with the rule's is not the rule: the match is exact.
+        assertFalse(
+                RuleDetectorSync.referencesAnyRule(
+                        detector(List.of("26a8d32e-0838-5589-948c-000000000000"), List.of("0838")), ruleIds));
     }
 
     // -----------------------------------------------------------------------
@@ -182,6 +217,60 @@ public class RuleDetectorSyncTests extends OpenSearchTestCase {
         assertEquals("and the caller is told once", 1, done.get());
     }
 
+    /** A refresh names the detectors it could not rebuild, with the reason. */
+    public void testARefreshReportsTheDetectorsThatFailed() throws Exception {
+        this.searchReturns(detectorHits(List.of(withSource("custom"), withSource("custom"))));
+        AtomicReference<RuleDetectorSync.RebuildResult> result = new AtomicReference<>();
+
+        RuleDetectorSync.rebuildDetectorsForRules(
+                this.client,
+                TestHelpers.xContentRegistry(),
+                List.of("rule-1"),
+                WriteRequest.RefreshPolicy.IMMEDIATE,
+                ActionListener.wrap(result::set, e -> fail("it failed: " + e)));
+
+        assertEquals(2, this.issued.size());
+        this.issued.get(0).onResponse(null);
+        this.issued.get(1).onFailure(new IllegalStateException("workflow not found"));
+
+        assertEquals(1, result.get().rebuilt());
+        assertEquals(Map.of(this.issuedFor.get(1), "workflow not found"), result.get().failed());
+    }
+
+    /**
+     * A refresh that cannot read the detectors fails, as it rebuilt none; a rule write still goes on.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAFailedDetectorLookupFailsTheRefreshOnly() {
+        doAnswer(
+                        invocation -> {
+                            ((ActionListener<SearchResponse>) invocation.getArgument(1))
+                                    .onFailure(new IllegalStateException("detectors index unavailable"));
+                            return null;
+                        })
+                .when(this.client)
+                .search(any(), any());
+        AtomicReference<Exception> refresh = new AtomicReference<>();
+        AtomicInteger ruleWrite = new AtomicInteger();
+
+        RuleDetectorSync.rebuildDetectorsForRules(
+                this.client,
+                TestHelpers.xContentRegistry(),
+                List.of("rule-1"),
+                WriteRequest.RefreshPolicy.IMMEDIATE,
+                ActionListener.wrap(r -> fail("it answered: " + r), refresh::set));
+        RuleDetectorSync.rebuildDetectorsForRule(
+                this.client,
+                TestHelpers.xContentRegistry(),
+                "custom_rules",
+                "rule-1",
+                WriteRequest.RefreshPolicy.IMMEDIATE,
+                ActionListener.wrap(v -> ruleWrite.incrementAndGet(), e -> fail("it failed: " + e)));
+
+        assertEquals("detectors index unavailable", refresh.get().getMessage());
+        assertEquals(1, ruleWrite.get());
+    }
+
     // -----------------------------------------------------------------------
     // How the remaining rebuilds are issued
     // -----------------------------------------------------------------------
@@ -229,6 +318,43 @@ public class RuleDetectorSyncTests extends OpenSearchTestCase {
         assertEquals("the detector is free again", 2, this.issued.size());
     }
 
+    /**
+     * The caller learns how each rebuild ended: a failed detector keeps its old queries, so a caller
+     * that depends on the new ones, such as a promotion, must not take it as done.
+     */
+    public void testTheCallerGetsTheFailureOfItsRebuild() {
+        List<Exception> outcomes = new ArrayList<>();
+        IllegalStateException failure = new IllegalStateException("workflow not found");
+
+        this.rebuild(detector("d1"), "rule-1", outcomes::add);
+        this.rebuild(detector("d2"), "rule-1", outcomes::add);
+        this.issued.get(0).onFailure(failure);
+        this.issued.get(1).onResponse(null);
+
+        assertEquals(2, outcomes.size());
+        assertSame(failure, outcomes.get(0));
+        assertNull("a rebuilt detector reports no failure", outcomes.get(1));
+    }
+
+    /**
+     * A pass owed after a failed one recompiles the detector again: its outcome is the one reported.
+     */
+    public void testAnOwedPassAfterAFailureReportsItsOwnOutcome() {
+        Detector detector = detector("d1");
+        AtomicReference<Exception> first = new AtomicReference<>(new Exception("not called"));
+        AtomicReference<Exception> coalesced = new AtomicReference<>(new Exception("not called"));
+
+        this.rebuild(detector, "rule-1", first::set);
+        this.rebuild(detector, "rule-2", coalesced::set);
+        assertNull("a coalesced caller is done at once", coalesced.get());
+
+        this.issued.get(0).onFailure(new IllegalStateException("workflow not found"));
+        assertEquals("the owed pass runs", 2, this.issued.size());
+        this.issued.get(1).onResponse(null);
+
+        assertNull("and it rebuilt the detector", first.get());
+    }
+
     /** Different detectors are independent: one in flight does not hold up another. */
     public void testDifferentDetectorsRebuildInParallel() {
         AtomicInteger done = new AtomicInteger();
@@ -255,10 +381,11 @@ public class RuleDetectorSyncTests extends OpenSearchTestCase {
         this.rebuild(
                 detector,
                 "rule-1",
-                () -> {
-                    done.incrementAndGet();
-                    throw new IllegalStateException("the caller's listener threw");
-                });
+                (Runnable)
+                        () -> {
+                            done.incrementAndGet();
+                            throw new IllegalStateException("the caller's listener threw");
+                        });
 
         this.issued.get(0).onResponse(null);
 

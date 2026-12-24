@@ -16,9 +16,21 @@
  */
 package org.opensearch.securityanalytics.rules.types;
 
+import org.opensearch.securityanalytics.rules.exceptions.SigmaValueError;
+
+import java.util.Locale;
+
 public class SigmaTypeFacade {
 
-    public static SigmaType sigmaType(Object val) {
+    /**
+     * The Sigma type of a value of a rule's detection.
+     *
+     * @param val the value, as the YAML parser read it
+     * @return its Sigma type
+     * @throws SigmaValueError if no Sigma type can hold the value, such as a number outside the
+     *     integer range or with decimals: a rule that drops it would match more than it says
+     */
+    public static SigmaType sigmaType(Object val) throws SigmaValueError {
         if (val == null) {
             return new SigmaNull();
         } else if (val.getClass().equals(Boolean.class)) {
@@ -29,8 +41,14 @@ public class SigmaTypeFacade {
             return new SigmaNumber((Float) val);
         } else if (val.getClass().equals(String.class)) {
             return new SigmaString((String) val);
-        } else {
-            return new SigmaNull();
         }
+        throw new SigmaValueError(
+                String.format(
+                        Locale.ROOT,
+                        "Value [%s] cannot be matched: a rule matches text, true, false, null and whole"
+                                + " numbers from %d to %d. Quote the value to match it as text.",
+                        val,
+                        Integer.MIN_VALUE,
+                        Integer.MAX_VALUE));
     }
 }
