@@ -62,6 +62,8 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
 
     private WTransportIndexRuleAction action;
 
+    private RuleIndices ruleIndices;
+
     /**
      * A cluster with the given {@code search.query.max_query_string_length} and no events index
      * template.
@@ -88,15 +90,19 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         when(ruleIndices.getThreadPool()).thenReturn(this.threadPool);
         when(ruleIndices.ruleIndexExists(true)).thenReturn(true);
         this.client = mock(Client.class);
-        this.action =
-                new WTransportIndexRuleAction(
-                        mock(TransportService.class),
-                        this.client,
-                        new ActionFilters(Collections.emptySet()),
-                        clusterService(MAX_QUERY_LENGTH),
-                        mock(LogTypeService.class),
-                        ruleIndices,
-                        NamedXContentRegistry.EMPTY);
+        this.ruleIndices = ruleIndices;
+        this.action = this.action(MAX_QUERY_LENGTH);
+    }
+
+    private WTransportIndexRuleAction action(int maxQueryLength) {
+        return new WTransportIndexRuleAction(
+                mock(TransportService.class),
+                this.client,
+                new ActionFilters(Collections.emptySet()),
+                clusterService(maxQueryLength),
+                mock(LogTypeService.class),
+                this.ruleIndices,
+                NamedXContentRegistry.EMPTY);
     }
 
     @After
@@ -183,6 +189,21 @@ public class WTransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("once a detector stores it, more than the 200 of"));
+        verifyNoInteractions(this.client);
+    }
+
+    public void testQueryADetectorCannotParseAnswersBadRequest() {
+        // Short enough to store, but more clauses than a detector's query parser accepts.
+        this.action = this.action(Integer.MAX_VALUE);
+        StringBuilder values = new StringBuilder();
+        for (int i = 0; i <= 1100; i++) {
+            values.append("      - v").append(i).append('\n');
+        }
+        OpenSearchException e =
+                this.failureWithDetection("  sel:\n    event.action:\n" + values + "  condition: sel\n");
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("indices.query.bool.max_clause_count"));
         verifyNoInteractions(this.client);
     }
 }

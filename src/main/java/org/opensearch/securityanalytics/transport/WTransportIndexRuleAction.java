@@ -231,9 +231,10 @@ public class WTransportIndexRuleAction
                 QueryBackend backend = new OSQueryBackend(Collections.emptyMap(), false);
                 List<Object> queries = backend.convertRule(parsedRule);
                 Set<String> queryFieldNames = backend.getQueryFields().keySet();
-                // A query a detector cannot store would leave the rule out of every detector that
-                // uses it, with only an error in the log: refused here, as rule/validate does.
-                WTransportValidateRuleAction.requireAllFit(
+                // A query a detector cannot store or parse would leave the rule out of every
+                // detector that uses it, with only an error in the log: refused here, as
+                // rule/validate does.
+                WTransportValidateRuleAction.requireAllUsable(
                         queries,
                         queryFieldNames,
                         WTransportValidateRuleAction.queryLimits(

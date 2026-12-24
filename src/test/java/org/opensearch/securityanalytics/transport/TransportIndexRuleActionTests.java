@@ -62,6 +62,10 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
 
     private TransportIndexRuleAction action;
 
+    private LogTypeService logTypeService;
+
+    private RuleIndices ruleIndices;
+
     @Before
     public void setUpAction() {
         this.threadPool = new TestThreadPool(this.getTestName());
@@ -90,18 +94,22 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
         when(ruleIndices.getThreadPool()).thenReturn(this.threadPool);
         when(ruleIndices.ruleIndexExists(false)).thenReturn(true);
 
-        this.action =
-                new TransportIndexRuleAction(
-                        mock(TransportService.class),
-                        mock(Client.class),
-                        new ActionFilters(Collections.emptySet()),
-                        WTransportIndexRuleActionTests.clusterService(
-                                WTransportIndexRuleActionTests.MAX_QUERY_LENGTH),
-                        mock(DetectorIndices.class),
-                        ruleIndices,
-                        NamedXContentRegistry.EMPTY,
-                        logTypeService,
-                        Settings.EMPTY);
+        this.logTypeService = logTypeService;
+        this.ruleIndices = ruleIndices;
+        this.action = this.action(WTransportIndexRuleActionTests.MAX_QUERY_LENGTH);
+    }
+
+    private TransportIndexRuleAction action(int maxQueryLength) {
+        return new TransportIndexRuleAction(
+                mock(TransportService.class),
+                mock(Client.class),
+                new ActionFilters(Collections.emptySet()),
+                WTransportIndexRuleActionTests.clusterService(maxQueryLength),
+                mock(DetectorIndices.class),
+                this.ruleIndices,
+                NamedXContentRegistry.EMPTY,
+                this.logTypeService,
+                Settings.EMPTY);
     }
 
     @After
@@ -188,5 +196,19 @@ public class TransportIndexRuleActionTests extends OpenSearchTestCase {
         Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
         Assert.assertTrue(
                 e.getMessage(), e.getMessage().contains("once a detector stores it, more than the 200 of"));
+    }
+
+    public void testQueryADetectorCannotParseAnswersBadRequest() {
+        // Short enough to store, but more clauses than a detector's query parser accepts.
+        this.action = this.action(Integer.MAX_VALUE);
+        StringBuilder values = new StringBuilder();
+        for (int i = 0; i <= 1100; i++) {
+            values.append("      - v").append(i).append('\n');
+        }
+        OpenSearchException e =
+                this.failureWithDetection("  sel:\n    event.action:\n" + values + "  condition: sel\n");
+        Assert.assertEquals(RestStatus.BAD_REQUEST, e.status());
+        Assert.assertTrue(
+                e.getMessage(), e.getMessage().contains("indices.query.bool.max_clause_count"));
     }
 }

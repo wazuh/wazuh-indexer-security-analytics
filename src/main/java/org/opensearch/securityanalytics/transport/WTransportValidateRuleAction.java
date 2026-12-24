@@ -219,18 +219,21 @@ public class WTransportValidateRuleAction
     }
 
     /**
-     * Checks that every compiled query of a rule fits in a detector's query index. The rule write
-     * actions run it before storing a rule: a rule whose query does not fit would be stored, and
+     * Checks that every compiled query of a rule fits in a detector's query index and parses as the
+     * query string a detector runs. The rule write actions run it before storing a rule, as {@code
+     * rule/validate} does: a rule whose query does not fit or does not parse would be stored, and
      * every detector that uses it would leave it out with only an error in the log.
      *
      * @param queries the compiled queries
      * @param fields the fields the queries use
      * @param limits the limits a compiled query must fit in
-     * @throws SecurityAnalyticsException with status 400 if a query is too long
+     * @throws SecurityAnalyticsException with status 400 if a query is too long or does not parse
      */
-    static void requireAllFit(List<Object> queries, Set<String> fields, QueryLimits limits) {
+    static void requireAllUsable(List<Object> queries, Set<String> fields, QueryLimits limits) {
         for (Object query : queries) {
-            requireFits(query.toString(), fields, limits);
+            String text = query.toString();
+            requireFits(text, fields, limits);
+            requireParses(text);
         }
     }
 
