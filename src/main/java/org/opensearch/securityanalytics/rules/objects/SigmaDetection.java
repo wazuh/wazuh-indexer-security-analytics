@@ -80,6 +80,11 @@ public class SigmaDetection {
                     SigmaDetectionItem item =
                     SigmaDetectionItem.fromMapping(defEntry.getKey(), Either.right(((List<Object>) val)));
                     detectionItems.add(Either.left(item));
+                } else {
+                    // A value no Sigma type holds, such as 3000000000 (a Long) or 1.5 (a Double):
+                    // refused, as skipping it would leave the selection matching more than it says.
+                    detectionItems.add(Either.left(SigmaDetectionItem.fromMapping(defEntry.getKey(),
+                            Either.left(val))));
                 }
             }
             return new SigmaDetection(detectionItems, null);

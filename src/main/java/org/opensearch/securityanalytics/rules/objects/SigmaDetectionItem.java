@@ -136,7 +136,12 @@ public class SigmaDetectionItem {
 
         List<SigmaType> sigmaTypes = new ArrayList<>();
         for (T v: values) {
-            SigmaType sigmaType = SigmaTypeFacade.sigmaType(v);
+            SigmaType sigmaType;
+            try {
+                sigmaType = SigmaTypeFacade.sigmaType(v);
+            } catch (SigmaValueError e) {
+                throw field == null ? e : new SigmaValueError("Field [" + field + "]: " + e.getMessage());
+            }
             // throws an error if sigmaType is an empty string and the modifier is "contains" or "startswith" or "endswith"
             boolean invalidModifierWithEmptyString = modifierIds.contains("contains") || modifierIds.contains("startswith") || modifierIds.contains("endswith");
             if (sigmaType.getClass().equals(SigmaString.class) && v.toString().isEmpty() && invalidModifierWithEmptyString) {
