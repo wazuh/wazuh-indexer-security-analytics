@@ -30,6 +30,7 @@ import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.search.SearchService;
+import org.opensearch.securityanalytics.config.monitors.DetectorMonitorConfig;
 import org.opensearch.securityanalytics.logtype.LogTypeService;
 import org.opensearch.securityanalytics.rules.backend.OSQueryBackend;
 import org.opensearch.securityanalytics.rules.backend.QueryBackend;
@@ -266,7 +267,9 @@ public class WTransportValidateRuleAction
 
     /**
      * Length of a compiled query as a detector's query index stores it: Alerting appends the index
-     * and the monitor id to each field the query names, after {@code <field>:} or {@code _exists_:}.
+     * and the monitor id to each field the query names, after {@code <field>:}, {@code
+     * <field>.cased:} (the case-sensitive copy that {@code |cased} and {@code |re} match on) or
+     * {@code _exists_:}.
      *
      * @param query the compiled query
      * @param fields the fields the query uses
@@ -277,6 +280,7 @@ public class WTransportValidateRuleAction
         long references = 0;
         for (String field : fields) {
             references += occurrences(query, field + ":");
+            references += occurrences(query, field + "." + DetectorMonitorConfig.CASED_SUB_FIELD + ":");
             references += occurrences(query, "_exists_: " + field);
         }
         return query.length() + references * fieldSuffixLength;

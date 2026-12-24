@@ -192,6 +192,13 @@ public class WTransportValidateRuleActionTests extends OpenSearchTestCase {
         assertEquals(
                 query.length() + 3 * 10,
                 WTransportValidateRuleAction.storedLength(query, Set.of("url.original", "user.name"), 10));
+
+        // |re without i and |cased match on the case-sensitive copy, <field>.cased, which alerting
+        // renames too.
+        String regex = "(url.original.cased: /a.*b/) OR (url.original: c)";
+        assertEquals(
+                regex.length() + 2 * 10,
+                WTransportValidateRuleAction.storedLength(regex, Set.of("url.original"), 10));
     }
 
     public void testTooManyClausesNamesTheLimitAndQuotesTheQueryShort() {
