@@ -38,7 +38,9 @@ import com.wazuh.securityanalytics.action.WRefreshDetectorsResponse;
  * Transport action that rebuilds, once each, the detectors referencing any of the given rules.
  *
  * <p>A rebuild re-indexes the detector, which recompiles its existing monitor from the rules'
- * stored queries: no monitor and no query index is added.
+ * stored queries: no monitor and no query index is added. The answer names the detectors whose
+ * rebuild failed, which keep their old queries, and a failure to read the detectors fails the
+ * request.
  *
  * @see WRefreshDetectorsAction
  * @see RuleDetectorSync#rebuildDetectorsForRules
@@ -93,7 +95,9 @@ public class WTransportRefreshDetectorsAction
                     request.getRuleIds(),
                     WriteRequest.RefreshPolicy.IMMEDIATE,
                     ActionListener.wrap(
-                            rebuilt -> restoring.onResponse(new WRefreshDetectorsResponse(rebuilt)),
+                            result ->
+                                    restoring.onResponse(
+                                            new WRefreshDetectorsResponse(result.rebuilt(), result.failed())),
                             restoring::onFailure));
         }
     }

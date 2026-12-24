@@ -23,9 +23,12 @@ import org.opensearch.core.xcontent.ToXContentObject;
 import org.opensearch.core.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
- * Response of a detector refresh: how many detectors were rebuilt.
+ * Response of a detector refresh: how many detectors were rebuilt, and which ones failed.
  *
  * @see WRefreshDetectorsAction
  */
@@ -34,14 +37,28 @@ public class WRefreshDetectorsResponse extends ActionResponse implements ToXCont
     /** Number of detectors rebuilt. */
     private final int detectors;
 
+    /** Detectors whose rebuild failed, by id, with the reason: they keep their old queries. */
+    private final Map<String, String> failed;
+
     /**
-     * Constructs a new WRefreshDetectorsResponse.
+     * Constructs a new WRefreshDetectorsResponse with no failed detector.
      *
      * @param detectors number of detectors rebuilt
      */
     public WRefreshDetectorsResponse(int detectors) {
+        this(detectors, Collections.emptyMap());
+    }
+
+    /**
+     * Constructs a new WRefreshDetectorsResponse.
+     *
+     * @param detectors number of detectors rebuilt
+     * @param failed detectors whose rebuild failed, by id, with the reason
+     */
+    public WRefreshDetectorsResponse(int detectors, Map<String, String> failed) {
         super();
         this.detectors = detectors;
+        this.failed = Collections.unmodifiableMap(new TreeMap<>(failed));
     }
 
     /**
@@ -51,17 +68,22 @@ public class WRefreshDetectorsResponse extends ActionResponse implements ToXCont
      * @throws IOException if an I/O error occurs during deserialization
      */
     public WRefreshDetectorsResponse(StreamInput sin) throws IOException {
-        this(sin.readVInt());
+        this(sin.readVInt(), sin.readMap(StreamInput::readString, StreamInput::readString));
     }
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         out.writeVInt(this.detectors);
+        out.writeMap(this.failed, StreamOutput::writeString, StreamOutput::writeString);
     }
 
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
-        return builder.startObject().field("detectors", this.detectors).endObject();
+        return builder
+                .startObject()
+                .field("detectors", this.detectors)
+                .field("failed", this.failed)
+                .endObject();
     }
 
     /**
@@ -71,5 +93,14 @@ public class WRefreshDetectorsResponse extends ActionResponse implements ToXCont
      */
     public int getDetectors() {
         return this.detectors;
+    }
+
+    /**
+     * Gets the detectors whose rebuild failed. They keep the queries compiled before the change.
+     *
+     * @return the failed detectors, by id, with the reason; empty if every rebuild succeeded
+     */
+    public Map<String, String> getFailed() {
+        return this.failed;
     }
 }

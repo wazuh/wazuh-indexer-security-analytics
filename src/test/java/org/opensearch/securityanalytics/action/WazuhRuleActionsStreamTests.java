@@ -24,6 +24,7 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 
 import com.wazuh.securityanalytics.action.WIndexCustomRuleRequest;
 import com.wazuh.securityanalytics.action.WIndexRuleRequest;
@@ -124,6 +125,16 @@ public class WazuhRuleActionsStreamTests extends OpenSearchTestCase {
         assertEquals(
                 3,
                 new WRefreshDetectorsResponse(roundTrip(new WRefreshDetectorsResponse(3))).getDetectors());
+        WRefreshDetectorsResponse failed =
+                new WRefreshDetectorsResponse(
+                        roundTrip(new WRefreshDetectorsResponse(1, Map.of("d2", "workflow not found"))));
+        assertEquals(1, failed.getDetectors());
+        assertEquals(Map.of("d2", "workflow not found"), failed.getFailed());
+        assertTrue(new WRefreshDetectorsResponse(3).getFailed().isEmpty());
+        assertEquals(
+                "{\"detectors\":1,\"failed\":{\"d2\":\"workflow not found\"}}",
+                org.opensearch.core.common.Strings.toString(
+                        org.opensearch.common.xcontent.XContentType.JSON, failed));
     }
 
     public void testValidateRuleRequestAndResponse() throws IOException {

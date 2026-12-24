@@ -19,6 +19,7 @@ package org.opensearch.securityanalytics.util;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.join.ScoreMode;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.WriteRequest;
@@ -50,6 +51,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -91,6 +93,14 @@ public final class RuleDetectorSync {
     private static final Map<String, Boolean> REBUILDS_IN_FLIGHT = new ConcurrentHashMap<>();
 
     private RuleDetectorSync() {}
+
+    /**
+     * What a rebuild of detectors did.
+     *
+     * @param rebuilt detectors rebuilt, or folded into a rebuild already in flight
+     * @param failed detectors whose rebuild failed, by id, with the reason
+     */
+    public record RebuildResult(int rebuilt, Map<String, String> failed) {}
 
     /**
      * Builds a query matching detectors that reference the given rule id through the given nested
@@ -157,28 +167,29 @@ public final class RuleDetectorSync {
                 detector -> true,
                 "rule [" + ruleId + "]",
                 refreshPolicy,
-                ActionListener.wrap(rebuilt -> listener.onResponse(null), listener::onFailure));
+                // Best-effort: a failed rebuild or detector lookup is logged and the rule write goes on.
+                ActionListener.wrap(result -> listener.onResponse(null), e -> listener.onResponse(null)));
     }
 
     /**
      * Rebuilds once every detector that references any of the given rules, as a custom or as a
      * pre-packaged rule, so their Monitors are recompiled from the current rule content. A detector
-     * that references several of the rules is rebuilt once. Best-effort, like {@link
-     * #rebuildDetectorsForRule}.
+     * that references several of the rules is rebuilt once. Unlike {@link #rebuildDetectorsForRule},
+     * the caller learns which detectors failed, as they keep their old queries.
      *
      * @param client the OpenSearch client
      * @param xContentRegistry registry used to parse detector documents
      * @param ruleIds the ids of the rules that changed
      * @param refreshPolicy refresh policy for the detector re-index
-     * @param listener notified with the number of referencing detectors handled: rebuilt, folded into
-     *     a rebuild already in flight, or failed and logged
+     * @param listener notified with the detectors rebuilt, or folded into a rebuild already in
+     *     flight, and the ones that failed; or with the failure to read the detectors
      */
     public static void rebuildDetectorsForRules(
             Client client,
             NamedXContentRegistry xContentRegistry,
             Collection<String> ruleIds,
             WriteRequest.RefreshPolicy refreshPolicy,
-            ActionListener<Integer> listener) {
+            ActionListener<RebuildResult> listener) {
         // Read every detector and pick the referencing ones here: a query with one clause per rule
         // id would exceed the maximum clause count for the rule sets of a CTI sync, and there are
         // few detectors.
@@ -197,7 +208,8 @@ public final class RuleDetectorSync {
      * Rebuilds every detector that matches the query and the predicate, one rebuild at a time per
      * detector (see {@link #rebuildOneAtATime}).
      *
-     * @param listener notified with the number of detectors handled
+     * @param listener notified with the detectors rebuilt and the ones that failed, or with the
+     *     failure to read the detectors
      */
     private static void rebuildDetectors(
             Client client,
@@ -206,7 +218,7 @@ public final class RuleDetectorSync {
             Predicate<Detector> keep,
             String change,
             WriteRequest.RefreshPolicy refreshPolicy,
-            ActionListener<Integer> listener) {
+            ActionListener<RebuildResult> listener) {
         SearchRequest searchRequest =
                 new SearchRequest(Detector.DETECTORS_INDEX)
                         .source(
@@ -226,7 +238,7 @@ public final class RuleDetectorSync {
                         response -> {
                             SearchHits hits = response.getHits();
                             if (hits.getHits().length == 0) {
-                                listener.onResponse(0);
+                                listener.onResponse(new RebuildResult(0, Map.of()));
                                 return;
                             }
 
@@ -250,38 +262,50 @@ public final class RuleDetectorSync {
                             }
 
                             if (detectors.isEmpty()) {
-                                listener.onResponse(0);
+                                listener.onResponse(new RebuildResult(0, Map.of()));
                                 return;
                             }
 
                             AtomicInteger remaining = new AtomicInteger(detectors.size());
                             AtomicInteger rebuilt = new AtomicInteger();
+                            Map<String, String> failed = new ConcurrentHashMap<>();
                             for (Detector detector : detectors) {
                                 rebuildOneAtATime(
                                         client,
                                         detector,
                                         refreshPolicy,
                                         change,
-                                        () -> {
-                                            rebuilt.incrementAndGet();
+                                        failure -> {
+                                            if (failure == null) {
+                                                rebuilt.incrementAndGet();
+                                            } else {
+                                                failed.put(detector.getId(), reason(failure));
+                                            }
                                             if (remaining.decrementAndGet() == 0) {
-                                                listener.onResponse(rebuilt.get());
+                                                listener.onResponse(new RebuildResult(rebuilt.get(), failed));
                                             }
                                         });
                             }
                         },
                         e -> {
-                            // Best-effort: a failed detector lookup must not break the rule write.
                             log.error("Failed to search detectors referencing {}", change, e);
-                            listener.onResponse(0);
+                            listener.onFailure(e);
                         }));
+    }
+
+    /** The reason a rebuild failed, for the caller: the message of its root cause. */
+    private static String reason(Exception failure) {
+        Throwable cause = ExceptionsHelper.unwrapCause(failure);
+        return cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
     }
 
     /**
      * Rebuilds one detector, unless a rebuild of it is already in flight. In that case the rebuild is
      * marked as owed, so one more pass runs when the current one finishes, and {@code onDone} is
-     * called straight away: the pass that is already running, or the one now owed, recompiles the
-     * detector from the rules as they stand, which covers this change as well.
+     * called straight away, as a success: the pass that is already running, or the one now owed,
+     * recompiles the detector from the rules as they stand, which covers this change as well.
+     * Otherwise {@code onDone} gets {@code null} once the detector is rebuilt, or the failure of its
+     * last pass.
      */
     // Package-private so the coalescing can be driven directly from the tests: reaching it through
     // rebuildDetectorsForRule would mean building a detectors search response for every case.
@@ -290,7 +314,7 @@ public final class RuleDetectorSync {
             Detector detector,
             WriteRequest.RefreshPolicy refreshPolicy,
             String change,
-            Runnable onDone) {
+            Consumer<Exception> onDone) {
         String detectorId = detector.getId();
         // One atomic operation: as a putIfAbsent plus a put, a rebuild completing in between would
         // leave the entry recreated with nothing in flight, so every later change to that detector
@@ -300,7 +324,7 @@ public final class RuleDetectorSync {
                     "Rebuild of detector [{}] already in flight; coalescing the one owed by {}",
                     detectorId,
                     change);
-            onDone.run();
+            onDone.accept(null);
             return;
         }
         issueRebuild(client, detector, refreshPolicy, change, onDone);
@@ -312,17 +336,17 @@ public final class RuleDetectorSync {
             Detector detector,
             WriteRequest.RefreshPolicy refreshPolicy,
             String change,
-            Runnable onDone) {
+            Consumer<Exception> onDone) {
         IndexDetectorRequest indexRequest =
                 new IndexDetectorRequest(detector.getId(), refreshPolicy, RestRequest.Method.PUT, detector);
         // Completes exactly once, whichever path gets there first: either listener arm, or the
         // catch. ActionListener.wrap routes an exception from the response arm into the failure arm,
         // and execute can deliver inline and still throw. Twice would release the detector mid-pass.
         AtomicBoolean completed = new AtomicBoolean();
-        Runnable complete =
-                () -> {
+        Consumer<Exception> complete =
+                failure -> {
                     if (completed.compareAndSet(false, true)) {
-                        completeRebuild(client, detector, refreshPolicy, change, onDone);
+                        completeRebuild(client, detector, refreshPolicy, change, failure, onDone);
                     }
                 };
         try {
@@ -332,7 +356,7 @@ public final class RuleDetectorSync {
                     ActionListener.wrap(
                             r -> {
                                 log.debug("Rebuilt detector [{}] after change to {}", detector.getId(), change);
-                                complete.run();
+                                complete.accept(null);
                             },
                             e -> {
                                 log.error(
@@ -340,7 +364,7 @@ public final class RuleDetectorSync {
                                         detector.getId(),
                                         change,
                                         e);
-                                complete.run();
+                                complete.accept(e);
                             }));
         } catch (Exception e) {
             // Otherwise the detector stays claimed for the lifetime of the node.
@@ -349,20 +373,22 @@ public final class RuleDetectorSync {
                     detector.getId(),
                     change,
                     e);
-            complete.run();
+            complete.accept(e);
         }
     }
 
     /**
      * Releases the detector, or keeps it and runs the owed pass. The check and the release are one
-     * atomic operation, so a rebuild asked for while this one was completing is not lost.
+     * atomic operation, so a rebuild asked for while this one was completing is not lost. An owed
+     * pass recompiles the detector again, so its outcome, not this pass's failure, is reported.
      */
     private static void completeRebuild(
             Client client,
             Detector detector,
             WriteRequest.RefreshPolicy refreshPolicy,
             String change,
-            Runnable onDone) {
+            Exception failure,
+            Consumer<Exception> onDone) {
         Boolean owed =
                 REBUILDS_IN_FLIGHT.compute(
                         detector.getId(), (id, pending) -> Boolean.TRUE.equals(pending) ? Boolean.FALSE : null);
@@ -371,7 +397,7 @@ public final class RuleDetectorSync {
             issueRebuild(client, detector, refreshPolicy, change, onDone);
             return;
         }
-        onDone.run();
+        onDone.accept(failure);
     }
 
     /** Drops the in-flight state. For tests, which share the static map across cases. */
