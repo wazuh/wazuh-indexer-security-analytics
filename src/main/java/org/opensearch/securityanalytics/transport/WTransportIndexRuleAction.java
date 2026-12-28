@@ -23,14 +23,16 @@ import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.index.IndexRequest;
-import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
+import org.opensearch.common.xcontent.XContentHelper;
+import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.ToXContent;
@@ -59,7 +61,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 import com.wazuh.securityanalytics.action.WIndexRuleAction;
 import com.wazuh.securityanalytics.action.WIndexRuleRequest;
@@ -75,8 +76,13 @@ import static org.opensearch.securityanalytics.model.Rule.PRE_PACKAGED_RULES_IND
  * external WIndexRuleRequest objects into internal IndexRuleRequest objects and delegating to the
  * standard rule indexing action.
  *
- * <p>Rules are indexed with an IMMEDIATE refresh policy to ensure they are available for search
- * immediately after indexing.
+ * <p>A rule is written with the refresh policy of the request. A caller that sends many rules at
+ * once asks for no refresh and refreshes the index itself after the last one: the refreshes of a
+ * shard run one at a time, so one per rule takes minutes on slow storage.
+ *
+ * <p>A rule that compiles to the document already stored is not written again, and answers {@code
+ * OK} instead of {@code CREATED}. The compiled queries are part of the comparison, so a rule whose
+ * text did not change is still written after an upgrade that changes the rule compiler.
  *
  * @see WIndexRuleAction
  * @see WIndexRuleRequest
@@ -123,9 +129,8 @@ public class WTransportIndexRuleAction
      * Executes the rule indexing action.
      *
      * <p>This method performs the following steps: 1. Creates an IndexRuleRequest with the rule data
-     * from the incoming request 2. Sets IMMEDIATE refresh policy to ensure the rule is searchable
-     * immediately 3. Executes the indexing action through the client 4. Returns the result via the
-     * provided listener
+     * from the incoming request 2. Applies the refresh policy of the request 3. Executes the indexing
+     * action through the client 4. Returns the result via the provided listener
      *
      * @param task the task associated with this action execution
      * @param request the rule indexing request containing the rule content and metadata
@@ -138,16 +143,24 @@ public class WTransportIndexRuleAction
         asyncAction.start();
     }
 
+    /** Whether the stored document is the one this source would write. */
+    static boolean isStored(GetResponse stored, BytesReference source) {
+        return stored != null
+                && stored.isExists()
+                && stored
+                        .getSourceAsMap()
+                        .equals(XContentHelper.convertToMap(source, false, XContentType.JSON).v2());
+    }
+
     class AsyncIndexRule {
         private final WIndexRuleRequest request;
         private final ActionListener<WIndexRuleResponse> listener;
-        private final AtomicReference<Object> response;
+        private volatile RestStatus status = RestStatus.CREATED;
         private final AtomicBoolean counter = new AtomicBoolean();
 
         AsyncIndexRule(WIndexRuleRequest request, ActionListener<WIndexRuleResponse> listener) {
             this.request = request;
             this.listener = listener;
-            this.response = new AtomicReference<>();
         }
 
         void start() {
@@ -271,74 +284,101 @@ public class WTransportIndexRuleAction
         }
 
         /**
-         * Indexes a Rule into the pre-packaged rules index. First reads the previously stored rule (if
-         * any) to capture its {@code enabled} state, so that a change to that state can trigger a
-         * rebuild of the detectors referencing the rule (see {@link #cascadeThenComplete}).
+         * Indexes a Rule into the pre-packaged rules index. Its field mappings go first, so that a
+         * stored rule always has them: a rule that is already stored is not written again, and would
+         * never get the ones a failed write left out. Then reads the previously stored rule (if any),
+         * to tell whether there is something to write and to capture its {@code enabled} state, so that
+         * a change to that state can trigger a rebuild of the detectors referencing the rule (see
+         * {@link #cascadeThenComplete}).
          */
-        void indexRule(Rule rule, Map<String, String> ruleFieldMappings) throws IOException {
+        void indexRule(Rule rule, Map<String, String> ruleFieldMappings) {
+            this.updateFieldMappings(
+                    rule,
+                    ruleFieldMappings,
+                    ActionListener.wrap(
+                            v -> AsyncIndexRule.this.indexIfChanged(rule),
+                            e -> {
+                                log.error("Failed to update field mappings for rule: {}", rule.getId(), e);
+                                AsyncIndexRule.this.onFailures(e);
+                            }));
+        }
+
+        /** Writes the rule unless the stored one is the same. */
+        private void indexIfChanged(Rule rule) {
             WTransportIndexRuleAction.this.client.get(
                     new GetRequest(PRE_PACKAGED_RULES_INDEX, rule.getId()),
                     ActionListener.wrap(
                             getResponse -> {
-                                try {
-                                    AsyncIndexRule.this.doIndexRule(
-                                            rule,
-                                            ruleFieldMappings,
-                                            AsyncIndexRule.this.previousEnabled(getResponse, rule));
-                                } catch (IOException e) {
-                                    AsyncIndexRule.this.onFailures(e);
+                                BytesReference source = AsyncIndexRule.this.source(rule);
+                                if (WTransportIndexRuleAction.isStored(getResponse, source)) {
+                                    AsyncIndexRule.this.completeUnchanged(rule);
+                                    return;
                                 }
+                                AsyncIndexRule.this.doIndexRule(
+                                        rule, source, AsyncIndexRule.this.previousEnabled(getResponse, rule));
                             },
                             e -> {
                                 // Fail-open: if the previous state can't be read, index anyway.
                                 // wasEnabled=true still triggers a rebuild when the new state is disabled.
                                 try {
-                                    AsyncIndexRule.this.doIndexRule(rule, ruleFieldMappings, true);
+                                    AsyncIndexRule.this.doIndexRule(rule, AsyncIndexRule.this.source(rule), true);
                                 } catch (IOException ex) {
                                     AsyncIndexRule.this.onFailures(ex);
                                 }
                             }));
         }
 
-        /** Indexes the rule document and, on success, updates field mappings then cascades. */
-        private void doIndexRule(Rule rule, Map<String, String> ruleFieldMappings, boolean wasEnabled)
-                throws IOException {
+        /** The rule as its document stores it. */
+        private BytesReference source(Rule rule) throws IOException {
+            return BytesReference.bytes(
+                    rule.toXContent(
+                            XContentFactory.jsonBuilder(),
+                            new ToXContent.MapParams(Map.of("with_type", "true"))));
+        }
+
+        /**
+         * Answers for a rule that was stored already. A caller that asked for a refresh still gets one:
+         * the stored rule may come from a caller that did not, and not be searchable yet.
+         */
+        private void completeUnchanged(Rule rule) {
+            this.status = RestStatus.OK;
+            if (this.request.getRefreshPolicy() == WriteRequest.RefreshPolicy.IMMEDIATE) {
+                this.refreshRules(() -> this.onOperation(rule));
+            } else {
+                this.onOperation(rule);
+            }
+        }
+
+        /** Makes the stored rules searchable, then goes on whether it worked or not. */
+        private void refreshRules(Runnable next) {
+            WTransportIndexRuleAction.this
+                    .client
+                    .admin()
+                    .indices()
+                    .prepareRefresh(PRE_PACKAGED_RULES_INDEX)
+                    .execute(
+                            ActionListener.wrap(
+                                    r -> next.run(),
+                                    e -> {
+                                        log.warn(
+                                                "Could not refresh [{}]: {}", PRE_PACKAGED_RULES_INDEX, e.getMessage());
+                                        next.run();
+                                    }));
+        }
+
+        /** Indexes the rule document and, on success, cascades. */
+        private void doIndexRule(Rule rule, BytesReference source, boolean wasEnabled) {
             IndexRequest indexRequest =
                     new IndexRequest(PRE_PACKAGED_RULES_INDEX)
                             .id(rule.getId())
-                            .source(
-                                    rule.toXContent(
-                                            XContentFactory.jsonBuilder(),
-                                            new ToXContent.MapParams(Map.of("with_type", "true"))))
-                            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+                            .source(source, XContentType.JSON)
+                            .setRefreshPolicy(this.request.getRefreshPolicy())
                             .timeout(TimeValue.timeValueSeconds(10));
             WTransportIndexRuleAction.this.client.index(
                     indexRequest,
-                    new ActionListener<>() {
-                        @Override
-                        public void onResponse(IndexResponse indexResponse) {
-                            // Update field mappings in the log type config index
-                            // This associates the fields with the integration/category
-                            AsyncIndexRule.this.updateFieldMappings(
-                                    rule,
-                                    ruleFieldMappings,
-                                    ActionListener.wrap(
-                                            v -> {
-                                                log.info("Successfully updated field mappings for rule: {}", rule.getId());
-                                                AsyncIndexRule.this.cascadeThenComplete(rule, wasEnabled, indexResponse);
-                                            },
-                                            e -> {
-                                                log.error("Failed to update field mappings for rule: {}", rule.getId(), e);
-                                                // Still consider the rule indexed successfully
-                                                AsyncIndexRule.this.cascadeThenComplete(rule, wasEnabled, indexResponse);
-                                            }));
-                        }
-
-                        @Override
-                        public void onFailure(Exception e) {
-                            AsyncIndexRule.this.listener.onFailure(e);
-                        }
-                    });
+                    ActionListener.wrap(
+                            response -> AsyncIndexRule.this.cascadeThenComplete(rule, wasEnabled),
+                            AsyncIndexRule.this::onFailures));
         }
 
         /**
@@ -346,10 +386,10 @@ public class WTransportIndexRuleAction
          * completes. When the state is unchanged it is a no-op, which avoids rebuild storms during bulk
          * CTI syncs. Best-effort: rebuild failures do not fail the rule write.
          */
-        private void cascadeThenComplete(Rule rule, boolean wasEnabled, IndexResponse indexResponse) {
+        private void cascadeThenComplete(Rule rule, boolean wasEnabled) {
             boolean nowEnabled = TransportIndexDetectorAction.isRuleEnabled(rule.getRule());
             if (wasEnabled == nowEnabled) {
-                this.onOperation(indexResponse, rule);
+                this.onOperation(rule);
                 return;
             }
             log.info(
@@ -357,6 +397,15 @@ public class WTransportIndexRuleAction
                     rule.getId(),
                     wasEnabled,
                     nowEnabled);
+            // The rebuild searches the rules, so it must see this one.
+            if (this.request.getRefreshPolicy() == WriteRequest.RefreshPolicy.NONE) {
+                this.refreshRules(() -> this.rebuildDetectors(rule));
+            } else {
+                this.rebuildDetectors(rule);
+            }
+        }
+
+        private void rebuildDetectors(Rule rule) {
             RuleDetectorSync.rebuildDetectorsForRule(
                     WTransportIndexRuleAction.this.client,
                     WTransportIndexRuleAction.this.xContentRegistry,
@@ -364,8 +413,8 @@ public class WTransportIndexRuleAction
                     rule.getId(),
                     WriteRequest.RefreshPolicy.IMMEDIATE,
                     ActionListener.wrap(
-                            v -> AsyncIndexRule.this.onOperation(indexResponse, rule),
-                            e -> AsyncIndexRule.this.onOperation(indexResponse, rule)));
+                            v -> AsyncIndexRule.this.onOperation(rule),
+                            e -> AsyncIndexRule.this.onOperation(rule)));
         }
 
         /**
@@ -422,8 +471,7 @@ public class WTransportIndexRuleAction
         }
 
         /** Handler for successful rule indexing operations. */
-        private void onOperation(IndexResponse response, Rule rule) {
-            this.response.set(response);
+        private void onOperation(Rule rule) {
             if (this.counter.compareAndSet(false, true)) {
                 this.finishHim(rule, null);
             }
@@ -448,8 +496,7 @@ public class WTransportIndexRuleAction
                                         if (t != null) {
                                             throw SecurityAnalyticsException.wrap(t);
                                         } else {
-                                            return new WIndexRuleResponse(
-                                                    rule.getId(), rule.getVersion(), RestStatus.CREATED);
+                                            return new WIndexRuleResponse(rule.getId(), rule.getVersion(), this.status);
                                         }
                                     }));
         }

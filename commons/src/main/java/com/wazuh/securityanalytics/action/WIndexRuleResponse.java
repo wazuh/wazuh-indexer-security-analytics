@@ -92,4 +92,14 @@ public class WIndexRuleResponse extends ActionResponse implements ToXContentObje
     public String getId() {
         return this.id;
     }
+
+    /**
+     * Gets the status of the operation.
+     *
+     * @return {@code CREATED} when the rule was written, {@code OK} when it was already stored as
+     *     sent
+     */
+    public RestStatus getStatus() {
+        return this.status;
+    }
 }

@@ -29,6 +29,7 @@ import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -68,6 +69,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -111,6 +113,15 @@ public class LogTypeService {
     private String defaultSchemaField;
 
     public int logTypeMappingVersion;
+
+    /** The field mappings of one {@link #indexFieldMappingsForWazuh} call, and who waits for them. */
+    private record FieldMappingsWrite(List<FieldMappingDoc> docs, ActionListener<Void> listener) {}
+
+    /** The field mappings to write once the current write finishes. Also guards the flag below. */
+    private final List<FieldMappingsWrite> waitingFieldMappings = new ArrayList<>();
+
+    /** Whether a write of field mappings is in progress. */
+    private boolean writingFieldMappings;
 
     @Inject
     public LogTypeService(
@@ -436,77 +447,160 @@ public class LogTypeService {
      * Indexes field mappings unconditionally (bypasses the enabledPrepackaged check). This is used by
      * Wazuh transport actions that need to index field mappings regardless of the
      * default_rules.enabled setting.
+     *
+     * <p>Calls that arrive while another one is being written are written together once it finishes.
+     * A mapping lists every log type that uses its field, so each write starts by reading what the
+     * index holds: with one write at a time, none reads the index before the previous one is visible
+     * and drops the log types it added. It also refreshes the index once per batch instead of once
+     * per rule, which on slow storage is most of the time a ruleset takes to load.
      */
     public void indexFieldMappingsForWazuh(
-            List<FieldMappingDoc> fieldMappingDocs, ActionListener<Void> listener) {
-        this.ensureConfigIndexIsInitialized(
-                ActionListener.wrap(
-                        e -> this.doIndexFieldMappingsUnconditionally(fieldMappingDocs, listener),
-                        listener::onFailure));
-    }
-
-    private void doIndexFieldMappingsUnconditionally(
             List<FieldMappingDoc> fieldMappingDocs, ActionListener<Void> listener) {
         if (fieldMappingDocs.isEmpty()) {
             listener.onResponse(null);
             return;
         }
+        synchronized (this.waitingFieldMappings) {
+            this.waitingFieldMappings.add(
+                    new FieldMappingsWrite(
+                            fieldMappingDocs,
+                            // The batch may be written by the thread of another caller.
+                            ContextPreservingActionListener.wrapPreservingContext(
+                                    listener, this.client.threadPool().getThreadContext())));
+            if (this.writingFieldMappings) {
+                return;
+            }
+            this.writingFieldMappings = true;
+        }
+        this.writeWaitingFieldMappings();
+    }
 
+    /** Writes every waiting field mapping in one batch, then the ones that arrived meanwhile. */
+    private void writeWaitingFieldMappings() {
+        List<FieldMappingsWrite> batch;
+        synchronized (this.waitingFieldMappings) {
+            if (this.waitingFieldMappings.isEmpty()) {
+                this.writingFieldMappings = false;
+                return;
+            }
+            batch = new ArrayList<>(this.waitingFieldMappings);
+            this.waitingFieldMappings.clear();
+        }
+        ActionListener<Void> done =
+                ActionListener.wrap(v -> this.finishBatch(batch, null), e -> this.finishBatch(batch, e));
+        try {
+            List<FieldMappingDoc> docs =
+                    this.combine(batch.stream().flatMap(write -> write.docs().stream()).toList());
+            this.ensureConfigIndexIsInitialized(
+                    ActionListener.wrap(
+                            v -> this.doIndexFieldMappingsUnconditionally(docs, done), done::onFailure));
+        } catch (Exception e) {
+            done.onFailure(e);
+        }
+    }
+
+    /**
+     * Starts the next batch, then tells the callers of this one how it went. Never throws: a caller
+     * that fails is its own problem, not that of the others or of the next batch.
+     */
+    private void finishBatch(List<FieldMappingsWrite> batch, Exception failure) {
+        this.writeWaitingFieldMappings();
+        for (FieldMappingsWrite write : batch) {
+            try {
+                if (failure == null) {
+                    write.listener().onResponse(null);
+                } else {
+                    write.listener().onFailure(failure);
+                }
+            } catch (Exception e) {
+                logger.warn("A caller failed after its field mappings were written", e);
+            }
+        }
+    }
+
+    /** One mapping per document id, with the log types of every rule that uses its field. */
+    private List<FieldMappingDoc> combine(List<FieldMappingDoc> docs) {
+        Map<String, FieldMappingDoc> combined = new LinkedHashMap<>();
+        for (FieldMappingDoc doc : docs) {
+            combined
+                    .computeIfAbsent(
+                            this.generateFieldMappingDocId(doc),
+                            id ->
+                                    new FieldMappingDoc(
+                                            doc.getRawField(), new HashMap<>(doc.getSchemaFields()), new HashSet<>()))
+                    .addLogTypes(doc.getLogTypes());
+        }
+        return new ArrayList<>(combined.values());
+    }
+
+    private void doIndexFieldMappingsUnconditionally(
+            List<FieldMappingDoc> fieldMappingDocs, ActionListener<Void> listener) {
         this.getAllFieldMappings(
                 ActionListener.wrap(
                         existingFieldMappings -> {
-                            // Always merge field mappings
-                            List<FieldMappingDoc> mergedFieldMappings =
-                                    this.mergeFieldMappings(existingFieldMappings, fieldMappingDocs);
-
-                            BulkRequest bulkRequest = new BulkRequest();
-                            mergedFieldMappings.stream()
-                                    .filter(FieldMappingDoc::isDirty)
-                                    .forEach(
-                                            fieldMappingDoc -> {
-                                                IndexRequest indexRequest = new IndexRequest(LOG_TYPE_INDEX);
-                                                try {
-                                                    indexRequest.id(
-                                                            fieldMappingDoc.getId() == null
-                                                                    ? this.generateFieldMappingDocId(fieldMappingDoc)
-                                                                    : fieldMappingDoc.getId());
-                                                    indexRequest.source(
-                                                            fieldMappingDoc.toXContent(XContentFactory.jsonBuilder(), null));
-                                                    indexRequest.opType(DocWriteRequest.OpType.INDEX);
-                                                    bulkRequest.add(indexRequest);
-                                                    bulkRequest.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-                                                } catch (IOException ex) {
-                                                    logger.error("Failed converting FieldMappingDoc to XContent!", ex);
-                                                }
-                                            });
-
-                            logger.info("Indexing [{}] fieldMappingDocs (Wazuh)", bulkRequest.numberOfActions());
-
-                            if (bulkRequest.numberOfActions() == 0) {
+                            // Only what the index does not hold yet: merging marks every mapping it is given
+                            // as changed, and most rules bring none.
+                            List<FieldMappingDoc> missing =
+                                    fieldMappingDocs.stream()
+                                            .filter(doc -> !LogTypeService.isStored(existingFieldMappings, doc))
+                                            .toList();
+                            if (missing.isEmpty()) {
                                 listener.onResponse(null);
                                 return;
                             }
+                            List<FieldMappingDoc> mergedFieldMappings =
+                                    this.mergeFieldMappings(existingFieldMappings, missing);
 
-                            // Always execute the bulk request
+                            BulkRequest bulkRequest =
+                                    new BulkRequest().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+                            for (FieldMappingDoc fieldMappingDoc : mergedFieldMappings) {
+                                if (!fieldMappingDoc.isDirty()) {
+                                    continue;
+                                }
+                                bulkRequest.add(
+                                        new IndexRequest(LOG_TYPE_INDEX)
+                                                .id(
+                                                        fieldMappingDoc.getId() == null
+                                                                ? this.generateFieldMappingDocId(fieldMappingDoc)
+                                                                : fieldMappingDoc.getId())
+                                                .source(fieldMappingDoc.toXContent(XContentFactory.jsonBuilder(), null))
+                                                .opType(DocWriteRequest.OpType.INDEX));
+                            }
+
+                            logger.debug("Indexing [{}] fieldMappingDocs (Wazuh)", bulkRequest.numberOfActions());
                             this.client.bulk(
                                     bulkRequest,
-                                    ActionListener.delegateFailure(
-                                            listener,
-                                            (l, r) -> {
-                                                if (r.hasFailures()) {
+                                    ActionListener.wrap(
+                                            response -> {
+                                                if (response.hasFailures()) {
                                                     logger.error(
-                                                            "FieldMappingDoc Bulk Index had failures: ", r.buildFailureMessage());
-                                                    listener.onFailure(new IllegalStateException(r.buildFailureMessage()));
+                                                            "FieldMappingDoc Bulk Index had failures: {}",
+                                                            response.buildFailureMessage());
+                                                    listener.onFailure(
+                                                            new IllegalStateException(response.buildFailureMessage()));
                                                 } else {
                                                     logger.info(
-                                                            "Loaded ["
-                                                                    + r.getItems().length
-                                                                    + "] field mapping docs successfully!");
+                                                            "Loaded [{}] field mapping docs successfully!",
+                                                            response.getItems().length);
                                                     listener.onResponse(null);
                                                 }
-                                            }));
+                                            },
+                                            listener::onFailure));
                         },
                         listener::onFailure));
+    }
+
+    /** Whether the index holds this mapping already, with all of its schema fields and log types. */
+    private static boolean isStored(List<FieldMappingDoc> stored, FieldMappingDoc doc) {
+        return stored.stream()
+                .anyMatch(
+                        other ->
+                                other.getRawField().equals(doc.getRawField())
+                                        && other
+                                                .getSchemaFields()
+                                                .entrySet()
+                                                .containsAll(doc.getSchemaFields().entrySet())
+                                        && other.getLogTypes().containsAll(doc.getLogTypes()));
     }
 
     private List<FieldMappingDoc> mergeFieldMappings(
