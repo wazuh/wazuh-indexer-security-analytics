@@ -729,7 +729,7 @@ public class TransportCorrelateFindingAction
                 return;
             }
             this.detector = resolved.get();
-            dispatchEnrichment(request.getFinding());
+            dispatchEnrichment(request.getFinding(), this.detector);
             if (correlationSkipped) {
                 onOperation();
                 return;
@@ -746,9 +746,9 @@ public class TransportCorrelateFindingAction
          * threat detector. Failures are swallowed and logged so a misbehaving enrichment cannot block
          * correlation.
          */
-        private void dispatchEnrichment(Finding finding) {
+        private void dispatchEnrichment(Finding finding, Detector detector) {
             try {
-                enrichedFindingService.enrich(finding);
+                enrichedFindingService.enrich(finding, detector);
             } catch (Exception e) {
                 log.warn("Enrichment dispatch failed for finding {}", finding.getId(), e);
             }
