@@ -68,6 +68,7 @@ import org.opensearch.securityanalytics.mapper.MapperService;
 import org.opensearch.securityanalytics.model.Detector;
 import org.opensearch.securityanalytics.model.DetectorInput;
 import org.opensearch.securityanalytics.model.DetectorRule;
+import org.opensearch.securityanalytics.model.DetectorTrigger;
 import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.model.RuleMetadata;
 import org.opensearch.securityanalytics.model.Value;
@@ -603,6 +604,61 @@ public class TransportIndexDetectorActionTests extends OpenSearchTestCase {
                         Pair.of("b", ruleWithBlob("b", "{\"title\":\"x\"}")));
 
         assertEquals(2, TransportIndexDetectorAction.filterEnabledRules(in).size());
+    }
+
+    /** A custom rule runs under its Content Manager id; a rule without one, under its document id. */
+    public void testAddRule_usesTheContentManagerId() {
+        Rule custom = ruleWithBlob("copy-1", "{}");
+        custom.setDocumentId("rule-1");
+        List<Pair<String, Rule>> rules = new ArrayList<>();
+
+        TransportIndexDetectorAction.addRule(custom, rules);
+        TransportIndexDetectorAction.addRule(ruleWithBlob("rule-2", "{}"), rules);
+
+        assertEquals(List.of("rule-1", "rule-2"), rules.stream().map(Pair::getKey).toList());
+        // The bucket level monitors and the chained findings take the id from the rule itself.
+        assertEquals(
+                List.of("rule-1", "rule-2"), rules.stream().map(r -> r.getValue().getId()).toList());
+    }
+
+    /** Alerting keeps one query per id, so a second rule with the same id must not replace it. */
+    public void testAddRule_keepsTheFirstRuleOfAnId() {
+        Rule standard = ruleWithBlob("rule-1", "{\"title\":\"standard\"}");
+        Rule custom = ruleWithBlob("copy-1", "{\"title\":\"custom\"}");
+        custom.setDocumentId("rule-1");
+        List<Pair<String, Rule>> rules = new ArrayList<>();
+
+        TransportIndexDetectorAction.addRule(standard, rules);
+        TransportIndexDetectorAction.addRule(custom, rules);
+
+        assertEquals(1, rules.size());
+        assertSame(standard, rules.get(0).getValue());
+    }
+
+    /**
+     * Up to 5.0.x a trigger fired for a custom rule only if it named the document id of the rule.
+     * Such a trigger keeps firing once the query carries the Content Manager id.
+     */
+    public void testTriggerRuleIds_followTheRule() {
+        DetectorTrigger trigger =
+                new DetectorTrigger(
+                        "t-1",
+                        "t",
+                        "1",
+                        List.of(),
+                        List.of("copy-1", "rule-2"),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of());
+
+        DetectorTrigger moved = trigger.withRuleIds(Map.of("copy-1", "rule-1"));
+
+        assertEquals(List.of("rule-1", "rule-2"), moved.getRuleIds());
+        assertEquals("t-1", moved.getId());
+        assertEquals(
+                "(query[id=rule-1] || query[id=rule-2])", moved.convertToCondition().getIdOrCode());
+        assertSame(trigger, trigger.withRuleIds(Map.of("copy-9", "rule-9")));
     }
 
     public void testFilterEnabledRules_empty_returnsEmpty() {

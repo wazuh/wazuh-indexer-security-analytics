@@ -300,7 +300,7 @@ public class TransportCorrelateFindingActionTests extends OpenSearchTestCase {
     /** Ids of every finding handed to the enrichment service, in dispatch order. */
     private static List<String> enrichedFindingIds(TestSetup s) {
         ArgumentCaptor<Finding> captor = ArgumentCaptor.forClass(Finding.class);
-        verify(s.enrichedFindingService, Mockito.atLeast(0)).enrich(captor.capture());
+        verify(s.enrichedFindingService, Mockito.atLeast(0)).enrich(captor.capture(), any());
         return captor.getAllValues().stream().map(Finding::getId).collect(Collectors.toList());
     }
 

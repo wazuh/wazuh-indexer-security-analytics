@@ -51,7 +51,14 @@ public class RuleValidator
         SearchSourceBuilder searchSourceBuilder = new SearchSourceBuilder();
         searchSourceBuilder.fetchSource(FetchSourceContext.FETCH_SOURCE);
 
-        QueryBuilder queryBuilder = QueryBuilders.termsQuery( RULE_ID, ruleIds.toArray(new String[]{}));
+        // Users know a custom rule by its Content Manager id, and a detector runs its copy in the custom space.
+        // A rule stored without a Content Manager document is known by its document id.
+        QueryBuilder queryBuilder = QueryBuilders.boolQuery()
+                .should(QueryBuilders.termsQuery(RULE_ID, ruleIds))
+                .should(QueryBuilders.boolQuery()
+                        .filter(QueryBuilders.termsQuery("rule." + Rule.DOCUMENT_ID_FIELD, ruleIds))
+                        .filter(QueryBuilders.termQuery("rule." + Rule.SPACE_FIELD, "custom")))
+                .minimumShouldMatch(1);
         SearchRequest searchRequest = new SearchRequest(Rule.CUSTOM_RULES_INDEX)
                 .source(new SearchSourceBuilder()
                         .seqNoAndPrimaryTerm(false)
@@ -92,7 +99,7 @@ public class RuleValidator
                         .collect(Collectors.toList());
 
                 if (missingRuleFields.size() > 0) {
-                    nonapplicableRuleIds.add(r.getId());
+                    nonapplicableRuleIds.add(r.getPublicId());
                 }
             }
             listener.onResponse(nonapplicableRuleIds);

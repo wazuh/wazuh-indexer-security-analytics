@@ -41,6 +41,7 @@ import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.env.Environment;
 import org.opensearch.env.NodeEnvironment;
+import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.codec.CodecServiceFactory;
 import org.opensearch.index.engine.EngineFactory;
@@ -354,6 +355,20 @@ public class SecurityAnalyticsPlugin extends Plugin
                 logTypeListCache,
                 correlationRulesCache,
                 eventsWriteBlock);
+    }
+
+    /**
+     * Tells the enrichment service of every rule stored on or deleted from this node, whatever wrote
+     * it, so that findings do not describe a rule as it was before the change. The rule indices have
+     * a copy on every data node.
+     */
+    @Override
+    public void onIndexModule(IndexModule indexModule) {
+        String index = indexModule.getIndex().getName();
+        if (this.enrichedFindingService != null
+                && (Rule.PRE_PACKAGED_RULES_INDEX.equals(index) || Rule.CUSTOM_RULES_INDEX.equals(index))) {
+            indexModule.addIndexOperationListener(this.enrichedFindingService);
+        }
     }
 
     /**

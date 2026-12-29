@@ -616,6 +616,18 @@ public class Rule implements Writeable, ToXContentObject {
      *
      * @return the original document UUID, or null if not set
      */
+    /**
+     * The id users know the rule by, the same in the Content Manager API, in the rule lists of a
+     * detector, in log test and in findings: the id of its Content Manager document. It does not
+     * change when the rule is promoted or updated, unlike the id of the document that stores a custom
+     * rule, which is internal and different in each space.
+     *
+     * @return the Content Manager id, or the document id of a rule stored without one.
+     */
+    public String getPublicId() {
+        return this.documentId == null || this.documentId.isBlank() ? this.id : this.documentId;
+    }
+
     public String getDocumentId() {
         return this.documentId;
     }

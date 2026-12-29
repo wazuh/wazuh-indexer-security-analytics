@@ -84,6 +84,11 @@ import java.util.stream.Collectors;
  * a string field is now lowercased, and {@code |re} and the {@code cased} modifier match a
  * case-preserving sub-field.
  *
+ * <p>The same rebuild moves a detector to the rule ids of this version. Up to 5.0.x the query of a
+ * custom rule carried the id of its rule document, which findings showed as {@code wazuh.rule.id};
+ * it now carries the Content Manager id. Every detector of those versions has a query index without
+ * the current analysis, so every one of them is rebuilt.
+ *
  * <p>Only user content is handled here: the rules of the custom rule index (the draft, test and
  * custom spaces) and the detectors outside the standard space. The standard content comes from the
  * content manager, which indexes its rules again and rebuilds its detectors when it loads them.
@@ -276,7 +281,7 @@ public class RuleQueryUpgrade implements ClusterStateListener {
         Rebuilt rebuilt = this.rebuildDetectors(this.changedRules);
         if (rebuilt.failed() > 0) {
             log.warn(
-                    "Brought {} user rules and {} user detectors up to date with case-insensitive matching; "
+                    "Brought {} user rules and {} user detectors up to date with this version; "
                             + "{} user detectors could not be rebuilt",
                     recompiled.documents(),
                     rebuilt.succeeded(),
@@ -286,7 +291,7 @@ public class RuleQueryUpgrade implements ClusterStateListener {
         this.changedRules.clear();
         if (recompiled.documents() > 0 || rebuilt.succeeded() > 0) {
             log.info(
-                    "Brought {} user rules and {} user detectors up to date with case-insensitive matching",
+                    "Brought {} user rules and {} user detectors up to date with this version",
                     recompiled.documents(),
                     rebuilt.succeeded());
         } else {

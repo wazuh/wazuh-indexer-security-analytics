@@ -19,6 +19,8 @@ package org.opensearch.securityanalytics.enrichment;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
+import org.apache.lucene.search.TotalHits;
+import org.opensearch.Version;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.NoShardAvailableActionException;
 import org.opensearch.action.bulk.BulkItemResponse;
@@ -29,8 +31,13 @@ import org.opensearch.action.get.MultiGetItemResponse;
 import org.opensearch.action.get.MultiGetRequest;
 import org.opensearch.action.get.MultiGetResponse;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchResponse;
+import org.opensearch.cluster.ClusterName;
+import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.block.ClusterBlockException;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.ClusterSettings;
@@ -47,9 +54,15 @@ import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.index.engine.Engine;
 import org.opensearch.index.get.GetResult;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.node.NodeClosedException;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.SearchHits;
+import org.opensearch.securityanalytics.config.monitors.DetectorMonitorConfig;
+import org.opensearch.securityanalytics.model.Detector;
+import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.securityanalytics.settings.SecurityAnalyticsSettings;
 import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.OpenSearchTestCase;
@@ -65,9 +78,11 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -83,6 +98,28 @@ import static org.mockito.Mockito.when;
 public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
     private WazuhEnrichedFindingService service;
+
+    /** The detector that owns the monitor of every finding. */
+    private static final Detector DETECTOR = WazuhEnrichedFindingServiceTests.detector();
+
+    private static Detector detector() {
+        Detector detector = mock(Detector.class);
+        when(detector.getId()).thenReturn("detector-1");
+        when(detector.getName()).thenReturn("Web servers");
+        return detector;
+    }
+
+    private Client client;
+
+    private ClusterState clusterState = ClusterState.EMPTY_STATE;
+
+    /** What the thread pool's clock reads, in milliseconds. */
+    private long now;
+
+    /** Searches of the custom rule index the service sent, with the listener waiting for each one. */
+    private final List<SentSearch> sentSearches = new ArrayList<>();
+
+    private record SentSearch(SearchRequest request, ActionListener<SearchResponse> listener) {}
 
     /** Bulks the service sent, in order, with the listener waiting for each one's outcome. */
     private final List<SentBulk> sentBulks = new ArrayList<>();
@@ -110,7 +147,17 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
     @SuppressWarnings("unchecked")
     public void setUp() throws Exception {
         super.setUp();
-        Client client = mock(Client.class);
+        client = mock(Client.class);
+        doAnswer(
+                        invocation -> {
+                            sentSearches.add(
+                                    new SentSearch(
+                                            invocation.getArgument(0),
+                                            (ActionListener<SearchResponse>) invocation.getArgument(1)));
+                            return null;
+                        })
+                .when(client)
+                .search(any(SearchRequest.class), any(ActionListener.class));
         doAnswer(
                         invocation -> {
                             SentBulk sent =
@@ -140,6 +187,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
                 .multiGet(any(MultiGetRequest.class), any(ActionListener.class));
         ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        when(threadPool.relativeTimeInMillis()).thenAnswer(invocation -> this.now);
         // Enriched documents are built on the calling thread, so a test sees them queued for writing
         // as soon as the source MultiGet is answered.
         when(threadPool.executor(ThreadPool.Names.GENERIC))
@@ -159,6 +207,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getSettings()).thenReturn(Settings.EMPTY);
         when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
+        when(clusterService.state()).thenAnswer(invocation -> this.clusterState);
 
         service =
                 new WazuhEnrichedFindingService(
@@ -348,7 +397,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
         Map<String, Object> rule =
                 (Map<String, Object>) ((Map<String, Object>) doc.get("wazuh")).get("rule");
-        assertEquals("rule.id must remain the doc-level query id", docLevelQueryId, rule.get("id"));
+        assertEquals("rule.id must be the Content Manager id", documentId, rule.get("id"));
         assertEquals(
                 "rule.sigma_id must be the rule's upstream sigma_id", sigmaId, rule.get("sigma_id"));
         assertNotEquals(
@@ -399,7 +448,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
         Map<String, Object> rule =
                 (Map<String, Object>) ((Map<String, Object>) doc.get("wazuh")).get("rule");
-        assertEquals("rule.id must remain the doc-level query id", docLevelQueryId, rule.get("id"));
+        assertEquals("rule.id must be the Content Manager id", documentId, rule.get("id"));
         assertFalse(
                 "sigma_id must be absent when the rule declares no upstream Sigma id",
                 rule.containsKey("sigma_id"));
@@ -446,6 +495,301 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         assertFalse(
                 "sigma_id must be absent when the rule metadata is unavailable",
                 rule.containsKey("sigma_id"));
+    }
+
+    // ── Traceability ────────────────────────────────────────────────────────
+
+    /** A finding says which detector, monitor and finding it comes from, and when it was detected. */
+    @SuppressWarnings("unchecked")
+    public void testBuildAndIndex_detectorMonitorAndFinding() throws Exception {
+        Map<String, Object> eventSource =
+                Map.of(
+                        "@timestamp",
+                        "2026-05-20T10:00:00.000Z",
+                        "wazuh",
+                        Map.of("integration", Map.of("category", "detection")));
+        Finding finding =
+                new Finding(
+                        "finding-1",
+                        List.of("doc-1"),
+                        List.of("doc-1"),
+                        "monitor-1",
+                        "monitor-name",
+                        "test-index",
+                        Collections.emptyList(),
+                        Instant.parse("2026-05-20T10:05:00.000Z"),
+                        "high");
+        DocLevelQuery query =
+                new DocLevelQuery("rule-1", "Rule", Collections.emptyList(), "a: 1", List.of("high"));
+
+        for (DocLevelQuery matched : Arrays.asList(query, null)) {
+            Map<String, Object> doc =
+                    this.invokeBuildAndIndex(finding, "detection", eventSource, "doc-1", matched);
+
+            Map<String, Object> wazuh = (Map<String, Object>) doc.get("wazuh");
+            Assert.assertEquals(Map.of("id", "detector-1", "name", "Web servers"), wazuh.get("detector"));
+            Assert.assertEquals(Map.of("id", "monitor-1"), wazuh.get("monitor"));
+            Assert.assertEquals(
+                    Map.of("id", "finding-1", "detected_at", "2026-05-20T10:05:00Z"), wazuh.get("finding"));
+            Assert.assertEquals(Map.of("category", "detection"), wazuh.get("integration"));
+            Assert.assertEquals("2026-05-20T10:00:00.000Z", doc.get("@timestamp"));
+            Assert.assertEquals(matched != null, wazuh.containsKey("rule"));
+        }
+    }
+
+    /**
+     * The findings mapping is strict: until the Setup plugin upgrades a findings index of an earlier
+     * version, its findings are written without the fields it would refuse, and with them right
+     * after.
+     */
+    @SuppressWarnings("unchecked")
+    public void testBuildAndIndex_waitsForTheFindingsMapping() throws Exception {
+        DocLevelQuery query =
+                new DocLevelQuery("rule-1", "Rule", Collections.emptyList(), "a: 1", List.of("high"));
+        Map<Integer, Boolean> traceabilityByVersion = new LinkedHashMap<>();
+        for (int schemaVersion : new int[] {50000, 50100, 50200}) {
+            this.clusterState = findingsIndexState(schemaVersion);
+            Map<String, Object> doc =
+                    this.invokeBuildAndIndex(
+                            WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS),
+                            "security",
+                            Map.of("wazuh", Map.of("integration", Map.of("category", "security"))),
+                            "doc-1",
+                            query);
+            Map<String, Object> wazuh = (Map<String, Object>) doc.get("wazuh");
+            Assert.assertTrue(wazuh.containsKey("rule"));
+            Assert.assertEquals(wazuh.containsKey("detector"), wazuh.containsKey("finding"));
+            Assert.assertEquals(wazuh.containsKey("detector"), wazuh.containsKey("monitor"));
+            traceabilityByVersion.put(schemaVersion, wazuh.containsKey("detector"));
+        }
+        Assert.assertEquals(Map.of(50000, false, 50100, true, 50200, true), traceabilityByVersion);
+    }
+
+    /** A cluster whose security findings go to an index whose mapping has the given version. */
+    private static ClusterState findingsIndexState(int schemaVersion) throws IOException {
+        IndexMetadata index =
+                IndexMetadata.builder(DetectorMonitorConfig.getWazuhFindingsIndex("security"))
+                        .settings(
+                                Settings.builder()
+                                        .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                                        .put(IndexMetadata.SETTING_INDEX_UUID, "findings"))
+                        .numberOfShards(1)
+                        .numberOfReplicas(0)
+                        .mappingVersion(schemaVersion)
+                        .putMapping("{\"_meta\":{\"schema_version\":" + schemaVersion + "}}")
+                        .build();
+        return ClusterState.builder(new ClusterName("test"))
+                .metadata(Metadata.builder().put(index, false))
+                .build();
+    }
+
+    /**
+     * The title, level and tags are those of the stored rule, not those the monitor was built with.
+     */
+    @SuppressWarnings("unchecked")
+    public void testBuildAndIndex_describesTheRuleAsStored() throws Exception {
+        Map<String, Object> eventSource = Map.of("host", Map.of("name", "web-1"));
+        DocLevelQuery query =
+                new DocLevelQuery(
+                        "rule-1", "Old title", Collections.emptyList(), "a: 1", List.of("low", "nginx", "old"));
+
+        Map<String, Object> doc =
+                this.invokeBuildAndIndex(
+                        WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS),
+                        "detection",
+                        eventSource,
+                        "doc-1",
+                        query,
+                        WazuhEnrichedFindingServiceTests.rule("rule-1", "New title - {{ host.name }}"));
+
+        Map<String, Object> rule =
+                (Map<String, Object>) ((Map<String, Object>) doc.get("wazuh")).get("rule");
+        Assert.assertEquals("New title - web-1", rule.get("title"));
+        Assert.assertEquals("high", rule.get("level"));
+        Assert.assertEquals(List.of("high", "nginx", "attack.t1190"), rule.get("tags"));
+    }
+
+    /**
+     * A custom rule is found by its Content Manager id in the custom space, since that is the id its
+     * monitor query carries, and it is read once for all its findings.
+     */
+    public void testCustomRule_isFoundByItsContentManagerIdAndCached() throws Exception {
+        this.enrichMatch("f-1", "doc-1", "rule-1");
+        this.answer(1, noRule(Rule.PRE_PACKAGED_RULES_INDEX), noRule(Rule.CUSTOM_RULES_INDEX));
+
+        String query = this.sentSearches.get(0).request().source().query().toString();
+        MatcherAssert.assertThat(query, containsString("rule.document.id"));
+        MatcherAssert.assertThat(query, containsString("rule.space"));
+        this.answerSearch(0, "copy-1", rule("rule-1", "Custom rule"));
+
+        this.enrichMatch("f-2", "doc-2", "rule-1");
+
+        Assert.assertEquals("the second finding only reads its event", 3, this.sentMultiGets.size());
+        Assert.assertEquals(1, this.sentSearches.size());
+        Assert.assertEquals(List.of("Custom rule", "Custom rule"), this.writtenRules("title"));
+        Assert.assertEquals(List.of("rule-1", "rule-1"), this.writtenRules("id"));
+    }
+
+    /**
+     * A monitor built before 5.1.0 carries the document id of the custom rule until it is rebuilt.
+     * Its findings carry the Content Manager id all the same, and the same document id as those the
+     * rebuilt monitor generates for the event, so the rebuild repeats no finding.
+     */
+    public void testCustomRule_ofAMonitorNotRebuiltYet() throws Exception {
+        this.enrichMatch("f-1", "doc-1", "copy-1");
+        this.answer(
+                1,
+                noRule(Rule.PRE_PACKAGED_RULES_INDEX),
+                storedRule(Rule.CUSTOM_RULES_INDEX, "copy-1", rule("rule-1", "Custom rule")));
+
+        Assert.assertEquals(List.of("rule-1"), this.writtenRules("id"));
+        Assert.assertEquals(
+                WazuhEnrichedFindingService.dedupId(EVENTS, "doc-1", "rule-1"),
+                this.pendingRequests().peek().id());
+        Assert.assertTrue(this.sentSearches.isEmpty());
+    }
+
+    /**
+     * A rule change shows in the next finding, whether it stores the rule or deletes it, and entries
+     * that nothing invalidated expire.
+     */
+    public void testRuleCache_isDroppedWhenARuleChangesAndExpires() throws Exception {
+        List<Runnable> changes =
+                List.of(
+                        () -> this.service.postIndex(null, null, (Engine.IndexResult) null),
+                        () -> this.service.postDelete(null, null, (Engine.DeleteResult) null),
+                        () -> this.now += WazuhEnrichedFindingService.RULE_CACHE_TTL.millis());
+        List<String> titles = new ArrayList<>();
+        for (int i = 0; i <= changes.size(); i++) {
+            this.enrichMatch("f-" + i, "doc-" + i, "rule-1");
+            Assert.assertEquals("the rule is read again", 2 * (i + 1), this.sentMultiGets.size());
+            titles.add("Title " + i);
+            this.answer(
+                    2 * i + 1,
+                    storedRule(Rule.PRE_PACKAGED_RULES_INDEX, "rule-1", rule("rule-1", "Title " + i)),
+                    noRule(Rule.CUSTOM_RULES_INDEX));
+            if (i < changes.size()) {
+                changes.get(i).run();
+            }
+        }
+        Assert.assertEquals(titles, this.writtenRules("title"));
+    }
+
+    /**
+     * A rule change while a finding is being enriched does not leave the finding without its rule.
+     */
+    public void testRuleCache_droppedWhileAFindingIsEnriched() throws Exception {
+        this.enrichMatch("f-1", "doc-1", "rule-1");
+        this.answer(1, noRule(Rule.PRE_PACKAGED_RULES_INDEX), noRule(Rule.CUSTOM_RULES_INDEX));
+        this.service.postIndex(null, null, (Engine.IndexResult) null);
+        this.answerSearch(0, "copy-1", rule("rule-1", "Custom rule"));
+
+        Assert.assertEquals(List.of("high"), this.writtenRules("level"));
+    }
+
+    /**
+     * A rule that could not be read is read again by the next finding, and its finding is written.
+     */
+    public void testRuleCache_doesNotKeepAFailedRead() throws Exception {
+        this.enrichMatch("f-1", "doc-1", "rule-1");
+        this.sentMultiGets.get(1).listener().onFailure(new RuntimeException("rule lookup failed"));
+        this.enrichMatch("f-2", "doc-2", "rule-1");
+        this.answer(3, noRule(Rule.PRE_PACKAGED_RULES_INDEX), noRule(Rule.CUSTOM_RULES_INDEX));
+        this.sentSearches.get(0).listener().onFailure(new RuntimeException("rule search failed"));
+        this.enrichMatch("f-3", "doc-3", "rule-1");
+
+        Assert.assertEquals("each finding reads its event and the rule", 6, this.sentMultiGets.size());
+        Assert.assertEquals(List.of("rule-1", "rule-1"), this.writtenRules("id"));
+        Assert.assertEquals(List.of("Monitor title", "Monitor title"), this.writtenRules("title"));
+    }
+
+    /** Hands over a finding of one rule and answers the read of its event, which exists. */
+    private void enrichMatch(String findingId, String docId, String queryId) {
+        int read = this.sentMultiGets.size();
+        this.service.enrich(
+                new Finding(
+                        findingId,
+                        List.of(docId),
+                        List.of(docId),
+                        "monitor-1",
+                        "monitor-name",
+                        EVENTS,
+                        List.of(
+                                new DocLevelQuery(
+                                        queryId, "Monitor title", Collections.emptyList(), "a: 1", List.of("low"))),
+                        Instant.now(),
+                        "high"),
+                DETECTOR);
+        this.answer(read, found(docId));
+    }
+
+    /** A stored rule, as the rule indices keep it. */
+    private static Map<String, Object> rule(String contentManagerId, String title) {
+        return Map.of(
+                "rule",
+                Map.of(
+                        "category",
+                        "nginx",
+                        "level",
+                        "high",
+                        "tags",
+                        List.of(Map.of("value", "attack.t1190")),
+                        "metadata",
+                        Map.of("title", title),
+                        "document",
+                        Map.of("id", contentManagerId),
+                        "space",
+                        "custom"));
+    }
+
+    private static MultiGetItemResponse storedRule(
+            String index, String id, Map<String, Object> source) {
+        try {
+            BytesReference bytes = BytesReference.bytes(XContentFactory.jsonBuilder().map(source));
+            return new MultiGetItemResponse(
+                    new GetResponse(new GetResult(index, id, 0, 1, 1, true, bytes, null, null)), null);
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static MultiGetItemResponse noRule(String index) {
+        return new MultiGetItemResponse(
+                new GetResponse(
+                        new GetResult(
+                                index,
+                                "rule-1",
+                                SequenceNumbers.UNASSIGNED_SEQ_NO,
+                                SequenceNumbers.UNASSIGNED_PRIMARY_TERM,
+                                -1,
+                                false,
+                                null,
+                                null,
+                                null)),
+                null);
+    }
+
+    /** Completes the {@code index}-th rule search with one rule document. */
+    private void answerSearch(int index, String id, Map<String, Object> source) throws IOException {
+        SearchHit hit = new SearchHit(0, id, Map.of(), Map.of());
+        hit.sourceRef(BytesReference.bytes(XContentFactory.jsonBuilder().map(source)));
+        SearchResponse response = mock(SearchResponse.class);
+        when(response.getHits())
+                .thenReturn(
+                        new SearchHits(
+                                new SearchHit[] {hit}, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0f));
+        this.sentSearches.get(index).listener().onResponse(response);
+    }
+
+    /** One field of {@code wazuh.rule} in every enriched finding waiting to be written, in order. */
+    @SuppressWarnings("unchecked")
+    private List<Object> writtenRules(String field) throws Exception {
+        List<Object> values = new ArrayList<>();
+        for (IndexRequest request : this.pendingRequests()) {
+            Map<String, Object> wazuh = (Map<String, Object>) request.sourceAsMap().get("wazuh");
+            values.add(((Map<String, Object>) wazuh.get("rule")).get(field));
+        }
+        return values;
     }
 
     // ── Rule title interpolation ────────────────────────────────────────────
@@ -836,7 +1180,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
      * answers that it does not exist, although the detector has already matched it.
      */
     public void testRead_prefersThePrimary() {
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
 
         Assert.assertEquals("_primary_first", this.sentMultiGets.get(0).request().preference());
     }
@@ -848,7 +1192,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
      */
     public void testRead_rejectedEventReadAgainOnNextFlush() throws Exception {
         this.service.enrich(
-                WazuhEnrichedFindingServiceTests.finding("f-1", List.of("doc-1", "doc-2"), EVENTS));
+                WazuhEnrichedFindingServiceTests.finding("f-1", List.of("doc-1", "doc-2"), EVENTS),
+                DETECTOR);
         this.answer(
                 0,
                 WazuhEnrichedFindingServiceTests.found("doc-1"),
@@ -876,7 +1221,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
      * had not applied it yet answers the same way. Found on the second read, its finding is written.
      */
     public void testRead_eventNotFoundThenFound_written() throws Exception {
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
         this.answer(0, WazuhEnrichedFindingServiceTests.notFound("doc-1"));
         Assert.assertTrue(this.writtenEventIds().isEmpty());
 
@@ -901,7 +1246,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
             appender.addExpectation(errors);
             this.service.setMaxRetries(2);
 
-            this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+            this.service.enrich(
+                    WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
             this.answer(0, WazuhEnrichedFindingServiceTests.notFound("doc-1"));
             for (int read = 1; read <= 2; read++) {
                 this.invokePrivate("periodicFlush");
@@ -933,7 +1279,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
      * once and reported as missing.
      */
     public void testRead_indexGone_givenUpAtOnceAsMissing() throws Exception {
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
         this.answer(
                 0, WazuhEnrichedFindingServiceTests.failed("doc-1", new IndexNotFoundException(EVENTS)));
 
@@ -956,7 +1302,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
             appender.addExpectation(errors);
             this.service.setMaxRetries(2);
 
-            this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+            this.service.enrich(
+                    WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
             this.answer(
                     0,
                     WazuhEnrichedFindingServiceTests.failed(
@@ -988,7 +1335,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
     /** A read that failed for a permanent reason is given up on at once, with its cause. */
     public void testRead_permanentFailure_givenUpAtOnce() throws Exception {
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
         this.answer(
                 0,
                 WazuhEnrichedFindingServiceTests.failed("doc-1", new IllegalArgumentException("bad id")));
@@ -1003,7 +1350,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
      */
     public void testRead_wholeMultiGetFailed_everyFindingReadAgain() throws Exception {
         this.service.enrich(
-                WazuhEnrichedFindingServiceTests.finding("f-1", List.of("doc-1", "doc-2"), EVENTS));
+                WazuhEnrichedFindingServiceTests.finding("f-1", List.of("doc-1", "doc-2"), EVENTS),
+                DETECTOR);
         this.sentMultiGets.get(0).listener().onFailure(new NodeClosedException((DiscoveryNode) null));
 
         Assert.assertEquals(1L, this.service.getRetriedReadCount());
@@ -1027,7 +1375,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
      */
     public void testRead_inlineFailure_readAgainOnlyOnNextFlush() throws Exception {
         this.inlineReadFailure = WazuhEnrichedFindingServiceTests.rejected();
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
         Assert.assertEquals(1, this.sentMultiGets.size());
         Assert.assertEquals(1L, this.service.getRetriedReadCount());
 
@@ -1047,8 +1395,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
      */
     public void testRead_retryQueueFull_overflowGivenUp() throws Exception {
         this.service.setMaxPendingRetries(1);
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-2", "doc-2", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-2", "doc-2", EVENTS), DETECTOR);
         this.answer(
                 0,
                 WazuhEnrichedFindingServiceTests.failed(
@@ -1073,18 +1421,18 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
      * reads.
      */
     public void testRead_transientFailurePausesBatchesUntilNextFlush() throws Exception {
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-2", "doc-2", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-2", "doc-2", EVENTS), DETECTOR);
         this.answer(0, WazuhEnrichedFindingServiceTests.notFound("doc-1"));
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-3", "doc-3", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-3", "doc-3", EVENTS), DETECTOR);
         Assert.assertEquals("A miss does not pause the reads", 3, this.sentMultiGets.size());
 
         this.answer(
                 1,
                 WazuhEnrichedFindingServiceTests.failed(
                         "doc-2", WazuhEnrichedFindingServiceTests.rejected()));
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-4", "doc-4", EVENTS));
-        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-5", "doc-5", EVENTS));
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-4", "doc-4", EVENTS), DETECTOR);
+        this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-5", "doc-5", EVENTS), DETECTOR);
         this.answer(2, WazuhEnrichedFindingServiceTests.found("doc-3"));
         Assert.assertEquals("No batch starts after the rejection", 3, this.sentMultiGets.size());
 
@@ -1099,7 +1447,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
     public void testRead_retriesDisabled_givenUpAtOnce() throws Exception {
         this.service.setMaxRetries(0);
         this.service.enrich(
-                WazuhEnrichedFindingServiceTests.finding("f-1", List.of("doc-1", "doc-2"), EVENTS));
+                WazuhEnrichedFindingServiceTests.finding("f-1", List.of("doc-1", "doc-2"), EVENTS),
+                DETECTOR);
         this.answer(
                 0,
                 WazuhEnrichedFindingServiceTests.notFound("doc-1"),
@@ -1124,7 +1473,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
             for (int i = 1; i <= 12; i++) {
                 docIds.add("doc-" + i);
             }
-            this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", docIds, EVENTS));
+            this.service.enrich(
+                    WazuhEnrichedFindingServiceTests.finding("f-1", docIds, EVENTS), DETECTOR);
             MultiGetItemResponse[] items =
                     docIds.stream()
                             .map(
@@ -1149,7 +1499,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
                 MockLogAppender.createForLoggers(LogManager.getLogger(WazuhEnrichedFindingService.class))) {
             LoggedLines warnings = new LoggedLines(Level.WARN);
             appender.addExpectation(warnings);
-            this.service.enrich(WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS));
+            this.service.enrich(
+                    WazuhEnrichedFindingServiceTests.finding("f-1", "doc-1", EVENTS), DETECTOR);
             this.answer(
                     0,
                     WazuhEnrichedFindingServiceTests.failed(
@@ -1295,9 +1646,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
     }
 
     /**
-     * Same as above, seeding the rule metadata cache with {@code ruleMetadata} for the primary
-     * query's id. An empty map stands for "metadata unavailable", matching what the service caches
-     * when the rules-index lookup returns nothing for a query.
+     * Same as above, with {@code ruleMetadata} as the stored rule of the primary query. An empty map
+     * stands for "metadata unavailable", as when the rule indices have no such rule.
      */
     @SuppressWarnings("unchecked")
     private Map<String, Object> invokeBuildAndIndex(
@@ -1311,18 +1661,24 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
         List<DocLevelQuery> queries = primaryQuery == null ? List.of() : List.of(primaryQuery);
 
-        if (primaryQuery != null) {
-            var cacheField = WazuhEnrichedFindingService.class.getDeclaredField("ruleMetadataCache");
-            cacheField.setAccessible(true);
-            ((Map<String, Map<String, Object>>) cacheField.get(service))
-                    .put(primaryQuery.getId(), ruleMetadata);
-        }
-
         Method method =
                 WazuhEnrichedFindingService.class.getDeclaredMethod(
-                        "buildDocAndIndex", Finding.class, String.class, Map.class, String.class, List.class);
+                        "buildDocAndIndex",
+                        WazuhEnrichedFindingService.DetectedFinding.class,
+                        String.class,
+                        Map.class,
+                        String.class,
+                        List.class,
+                        Map.class);
         method.setAccessible(true);
-        method.invoke(service, finding, category, eventSource, docId, queries);
+        method.invoke(
+                service,
+                new WazuhEnrichedFindingService.DetectedFinding(finding, "detector-1", "Web servers"),
+                category,
+                eventSource,
+                docId,
+                queries,
+                primaryQuery == null ? Map.of() : Map.of(primaryQuery.getId(), ruleMetadata));
 
         // The last pending request contains the indexed document
         var lastRequest = pendingRequests().stream().reduce((first, second) -> second).orElse(null);
@@ -1333,8 +1689,8 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
     /**
      * Invokes the private buildDocAndIndex method with an arbitrary query list and returns the index
      * requests it queued, in order. Unlike {@link #invokeBuildAndIndex} this exposes the requests
-     * themselves, so a test can assert on the document id and not only on the source. Rule metadata
-     * is seeded as unavailable for every query, which the id does not depend on.
+     * themselves, so a test can assert on the document id and not only on the source. The stored rule
+     * is unavailable for every query.
      */
     @SuppressWarnings("unchecked")
     private List<IndexRequest> invokeBuildAndCaptureRequests(
@@ -1345,18 +1701,24 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
             List<DocLevelQuery> queries)
             throws Exception {
 
-        var cacheField = WazuhEnrichedFindingService.class.getDeclaredField("ruleMetadataCache");
-        cacheField.setAccessible(true);
-        var cache = (Map<String, Map<String, Object>>) cacheField.get(service);
-        for (DocLevelQuery query : queries) {
-            cache.put(query.getId(), Map.of());
-        }
-
         Method method =
                 WazuhEnrichedFindingService.class.getDeclaredMethod(
-                        "buildDocAndIndex", Finding.class, String.class, Map.class, String.class, List.class);
+                        "buildDocAndIndex",
+                        WazuhEnrichedFindingService.DetectedFinding.class,
+                        String.class,
+                        Map.class,
+                        String.class,
+                        List.class,
+                        Map.class);
         method.setAccessible(true);
-        method.invoke(service, finding, category, eventSource, docId, queries);
+        method.invoke(
+                service,
+                new WazuhEnrichedFindingService.DetectedFinding(finding, "detector-1", "Web servers"),
+                category,
+                eventSource,
+                docId,
+                queries,
+                Map.of());
 
         return List.copyOf(pendingRequests());
     }
@@ -1444,7 +1806,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         service.setMaxPending(2);
 
         for (int i = 1; i <= 5; i++) {
-            service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"));
+            service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"), DETECTOR);
         }
 
         assertEquals(
@@ -1457,7 +1819,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         assertEquals("the waiting findings leave the queue in one batch", 2, sentMultiGets.size());
         assertEquals(List.of("doc-2", "doc-3"), docIds(sentMultiGets.get(1)));
 
-        service.enrich(finding("finding-6", "doc-6", "wazuh-events-v5-test"));
+        service.enrich(finding("finding-6", "doc-6", "wazuh-events-v5-test"), DETECTOR);
         assertEquals("the queue has room again", 2L, service.getRejectedCount());
     }
 
@@ -1467,7 +1829,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
         service.setMaxPending(1);
 
         for (int i = 1; i <= 3; i++) {
-            service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"));
+            service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"), DETECTOR);
         }
 
         assertEquals(0L, service.getRejectedCount());
@@ -1514,7 +1876,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
             // finding-1 is in flight, 2 and 3 wait, 4 to 6 are refused.
             for (int i = 1; i <= 6; i++) {
-                service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"));
+                service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"), DETECTOR);
             }
             invokePrivate("periodicFlush");
             assertEquals(1, errors.lines.size());
@@ -1525,7 +1887,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
             assertEquals("a flush with no new refusal logs nothing", 1, errors.lines.size());
 
             for (int i = 7; i <= 8; i++) {
-                service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"));
+                service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"), DETECTOR);
             }
             invokePrivate("periodicFlush");
             assertEquals(2, errors.lines.size());
@@ -1551,7 +1913,7 @@ public class WazuhEnrichedFindingServiceTests extends OpenSearchTestCase {
 
             // finding-1 is in flight, 2 and 3 wait, 4 is refused.
             for (int i = 1; i <= 4; i++) {
-                service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"));
+                service.enrich(finding("finding-" + i, "doc-" + i, "wazuh-events-v5-test"), DETECTOR);
             }
             service.close();
             service.close();

@@ -152,6 +152,15 @@ public class RuleQueryUpgradeTests extends OpenSearchTestCase {
         assertFalse(RuleQueryUpgrade.needsRebuild(detector, Set.of(), Metadata.builder().build()));
     }
 
+    public void testADetectorOfAnEarlierVersionIsRebuiltWhateverItsRules() {
+        // Its monitor carries the document ids of its custom rules even when no rule compiles
+        // differently, and the query index is what tells that it was built by an earlier version.
+        String alias = ".opensearch-sap-test-detectors-queries-optimized-stale";
+        Detector detector = this.detector(alias, "cm-1");
+
+        assertTrue(RuleQueryUpgrade.needsRebuild(detector, Set.of(), this.metadata(alias, false)));
+    }
+
     public void testAStandardDetectorIsLeftToTheContentManager() {
         // The content manager rebuilds the standard detectors when it loads the standard content.
         String alias = ".opensearch-sap-test-detectors-queries-optimized-stale";

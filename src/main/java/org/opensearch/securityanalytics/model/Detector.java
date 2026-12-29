@@ -641,6 +641,10 @@ public class Detector implements Writeable, ToXContentObject {
         return triggers;
     }
 
+    public void setTriggers(List<DetectorTrigger> triggers) {
+        this.triggers = triggers;
+    }
+
     public String getRuleIndex() {
         return ruleIndex;
     }

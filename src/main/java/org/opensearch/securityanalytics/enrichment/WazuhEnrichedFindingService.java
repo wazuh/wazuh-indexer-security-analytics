@@ -27,6 +27,11 @@ import org.opensearch.action.get.MultiGetItemResponse;
 import org.opensearch.action.get.MultiGetRequest;
 import org.opensearch.action.get.MultiGetResponse;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.support.IndicesOptions;
+import org.opensearch.cluster.metadata.IndexAbstraction;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.cluster.routing.Preference;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.unit.TimeValue;
@@ -35,12 +40,20 @@ import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.commons.alerting.model.DocLevelQuery;
 import org.opensearch.commons.alerting.model.Finding;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.index.engine.Engine;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.index.shard.IndexingOperationListener;
 import org.opensearch.node.NodeClosedException;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.securityanalytics.config.monitors.DetectorMonitorConfig;
+import org.opensearch.securityanalytics.model.Detector;
 import org.opensearch.securityanalytics.model.LOG_CATEGORY;
 import org.opensearch.securityanalytics.model.Rule;
+import org.opensearch.securityanalytics.model.RuleMetadata;
 import org.opensearch.securityanalytics.settings.SecurityAnalyticsSettings;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
@@ -58,9 +71,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -76,8 +91,10 @@ import java.util.stream.Collectors;
  * caller. The existing {@code .opensearch-sap-{category}-findings-*} write path is unaffected.
  *
  * <p>Rule metadata is cached in memory to avoid repeated round-trips for the same rule across
- * findings. Index requests are batched into bulk requests every {@link #bulkBatchSize} items, with
- * a periodic flush every {@link #flushIntervalSeconds} seconds to drain any remainder.
+ * findings, and dropped as soon as a rule changes (see {@link #postIndex}), so a finding never
+ * describes a rule as it no longer is. Index requests are batched into bulk requests every {@link
+ * #bulkBatchSize} items, with a periodic flush every {@link #flushIntervalSeconds} seconds to drain
+ * any remainder.
  *
  * <p>Concurrent in-flight enrichment chains are bounded by {@link #maxInFlight} to prevent
  * transport-layer overload on resource-constrained nodes.
@@ -87,7 +104,7 @@ import java.util.stream.Collectors;
  * after an outage, a retry, or a checkpoint that failed to advance — rewrites the same document
  * instead of appending an indistinguishable copy.
  */
-public class WazuhEnrichedFindingService implements Closeable {
+public class WazuhEnrichedFindingService implements Closeable, IndexingOperationListener {
 
     private static final Logger log = LogManager.getLogger(WazuhEnrichedFindingService.class);
 
@@ -131,7 +148,17 @@ public class WazuhEnrichedFindingService implements Closeable {
                     .map(LOG_CATEGORY::getLowerCaseName)
                     .collect(Collectors.toUnmodifiableSet());
 
+    /**
+     * The schema version of the findings template that maps {@code wazuh.detector}, {@code
+     * wazuh.monitor} and {@code wazuh.finding}: 5.1.0.
+     */
+    static final int TRACEABILITY_SCHEMA_VERSION = 50100;
+
+    /** Whether the write index of each findings data stream maps the fields above. */
+    private final Map<String, FindingsMapping> findingsMappings = new ConcurrentHashMap<>();
+
     private final Client client;
+    private final ClusterService clusterService;
     private final ThreadPool threadPool;
     private final TimeValue indexTimeout;
     private volatile boolean enabled;
@@ -143,7 +170,15 @@ public class WazuhEnrichedFindingService implements Closeable {
      * ruleCacheMaxSize} and re-fetched on demand. Wrapped in a synchronized map because access-order
      * reordering mutates the structure on every read.
      */
-    private final Map<String, Map<String, Object>> ruleMetadataCache;
+    private final Map<String, CachedRule> ruleMetadataCache;
+
+    /**
+     * How long rule metadata is reused. A rule change drops the cache at once on every node that
+     * holds a copy of the rule index, which is every data node unless the cluster has more of them
+     * than the index has copies. This bounds how long a change goes unnoticed on the others, and
+     * after a read that raced with the change.
+     */
+    static final TimeValue RULE_CACHE_TTL = TimeValue.timeValueSeconds(60);
 
     /** Findings waiting to be enriched, processed when an in-flight slot becomes available. */
     private final ConcurrentLinkedQueue<PendingRead> findingsQueue = new ConcurrentLinkedQueue<>();
@@ -247,6 +282,7 @@ public class WazuhEnrichedFindingService implements Closeable {
             int ruleCacheMaxSize,
             ClusterService clusterService) {
         this.client = client;
+        this.clusterService = clusterService;
         this.threadPool = threadPool;
         this.enabled = enabled;
         this.indexTimeout = indexTimeout;
@@ -272,7 +308,7 @@ public class WazuhEnrichedFindingService implements Closeable {
                 Collections.synchronizedMap(
                         new LinkedHashMap<>(16, 0.75f, true) {
                             @Override
-                            protected boolean removeEldestEntry(Map.Entry<String, Map<String, Object>> eldest) {
+                            protected boolean removeEldestEntry(Map.Entry<String, CachedRule> eldest) {
                                 return ruleCacheMaxSize > 0 && size() > ruleCacheMaxSize;
                             }
                         });
@@ -385,11 +421,35 @@ public class WazuhEnrichedFindingService implements Closeable {
         }
     }
 
+    /** Drops the rule metadata when a rule is stored on this node, whatever wrote it. */
+    @Override
+    public void postIndex(ShardId shardId, Engine.Index index, Engine.IndexResult result) {
+        this.invalidateRules();
+    }
+
+    /** Drops the rule metadata when a rule is deleted from this node, whatever deleted it. */
+    @Override
+    public void postDelete(ShardId shardId, Engine.Delete delete, Engine.DeleteResult result) {
+        this.invalidateRules();
+    }
+
+    /**
+     * Forgets the metadata of every rule. Rules change rarely and all are read again in a request or
+     * two, so finding out which entry a document backs is not worth it: the document id of a custom
+     * rule is not the id the rule is cached by, and a promotion can move the rule to a new document.
+     */
+    private void invalidateRules() {
+        this.ruleMetadataCache.clear();
+    }
+
     /**
      * Entry point. Called from {@code TransportCorrelateFindingAction} after the detector is
      * resolved. All work is async; the caller is not blocked.
+     *
+     * @param finding the finding to enrich.
+     * @param detector the detector that owns the monitor that generated the finding.
      */
-    public void enrich(Finding finding) {
+    public void enrich(Finding finding, Detector detector) {
         if (!this.enabled) {
             return;
         }
@@ -414,7 +474,9 @@ public class WazuhEnrichedFindingService implements Closeable {
                     finding.getMonitorId());
             return;
         }
-        this.findingsQueue.add(new PendingRead(finding, relatedDocIds, 0));
+        this.findingsQueue.add(
+                new PendingRead(
+                        new DetectedFinding(finding, detector.getId(), detector.getName()), relatedDocIds, 0));
         this.processQueue();
     }
 
@@ -579,7 +641,7 @@ public class WazuhEnrichedFindingService implements Closeable {
             }
             if (!validSources.isEmpty()) {
                 validEntries.add(
-                        new FindingDocs(read.finding(), validDocIds, validSources, validCategories));
+                        new FindingDocs(read.detected(), validDocIds, validSources, validCategories));
             }
         }
         this.reportUnread(unread);
@@ -600,7 +662,7 @@ public class WazuhEnrichedFindingService implements Closeable {
 
         for (FindingDocs fd : validEntries) {
             this.fetchRuleMetadataAndIndex(
-                    fd.finding, fd.docIds, fd.eventSources, fd.categories, onOneDone);
+                    fd.detected, fd.docIds, fd.eventSources, fd.categories, onOneDone);
         }
     }
 
@@ -675,7 +737,7 @@ public class WazuhEnrichedFindingService implements Closeable {
             this.readRetryQueueSize.decrementAndGet();
             return false;
         }
-        this.readRetryQueue.add(new PendingRead(read.finding(), docIds, read.attempts() + 1));
+        this.readRetryQueue.add(new PendingRead(read.detected(), docIds, read.attempts() + 1));
         this.retriedReadCount.incrementAndGet();
         return true;
     }
@@ -736,17 +798,17 @@ public class WazuhEnrichedFindingService implements Closeable {
 
     /** Groups a finding with its resolved triggering documents from the combined batch MultiGet. */
     private static final class FindingDocs {
-        final Finding finding;
+        final DetectedFinding detected;
         final List<String> docIds;
         final List<Map<String, Object>> eventSources;
         final List<String> categories;
 
         FindingDocs(
-                Finding finding,
+                DetectedFinding detected,
                 List<String> docIds,
                 List<Map<String, Object>> eventSources,
                 List<String> categories) {
-            this.finding = finding;
+            this.detected = detected;
             this.docIds = docIds;
             this.eventSources = eventSources;
             this.categories = categories;
@@ -817,88 +879,198 @@ public class WazuhEnrichedFindingService implements Closeable {
 
     /**
      * Fetches rule metadata for every N {@link DocLevelQuery} in the finding (using the cache for
-     * already-seen rules and a single batched MultiGet for the rest), then generates M×N enriched
-     * findings via {@link #buildAllFindingsAndComplete}.
+     * already-seen rules and reading the rest together), then generates M×N enriched findings via
+     * {@link #buildAllFindingsAndComplete}.
+     *
+     * <p>The metadata travels with the finding rather than being read back from the cache, which a
+     * rule change can empty at any point in between.
      */
     private void fetchRuleMetadataAndIndex(
-            Finding finding,
+            DetectedFinding detected,
             List<String> docIds,
             List<Map<String, Object>> eventSources,
             List<String> categories,
             Runnable onComplete) {
 
-        List<DocLevelQuery> queries = finding.getDocLevelQueries();
-        if (queries.isEmpty()) {
-            this.buildAllFindingsAndComplete(
-                    finding, docIds, eventSources, categories, List.of(), onComplete);
-            return;
+        List<DocLevelQuery> queries = detected.finding().getDocLevelQueries();
+        Map<String, Map<String, Object>> rules = new HashMap<>();
+        Set<String> uncachedRuleIds = new LinkedHashSet<>();
+        for (DocLevelQuery query : queries) {
+            Map<String, Object> cached = this.cachedRule(query.getId());
+            if (cached == null) {
+                uncachedRuleIds.add(query.getId());
+            } else {
+                rules.put(query.getId(), cached);
+            }
         }
-
-        // Collect rule IDs not yet in the cache
-        List<String> uncachedRuleIds =
-                queries.stream()
-                        .map(DocLevelQuery::getId)
-                        .filter(id -> !this.ruleMetadataCache.containsKey(id))
-                        .distinct()
-                        .collect(Collectors.toList());
-
         if (uncachedRuleIds.isEmpty()) {
             this.buildAllFindingsAndComplete(
-                    finding, docIds, eventSources, categories, queries, onComplete);
+                    detected, docIds, eventSources, categories, queries, rules, onComplete);
             return;
         }
 
-        // Fetch all uncached rules in a single MultiGet (2 index lookups per rule)
+        this.fetchRules(
+                uncachedRuleIds,
+                ActionListener.wrap(
+                        fetched -> {
+                            rules.putAll(fetched);
+                            this.buildAllFindingsAndComplete(
+                                    detected, docIds, eventSources, categories, queries, rules, onComplete);
+                        },
+                        e -> {
+                            // Not cached: the next finding of these rules reads them again.
+                            log.warn(
+                                    "Failed to fetch rule metadata for finding {}, indexing without rule fields",
+                                    detected.finding().getId(),
+                                    e);
+                            this.buildAllFindingsAndComplete(
+                                    detected, docIds, eventSources, categories, queries, rules, onComplete);
+                        }));
+    }
+
+    /** The cached metadata of a rule, or {@code null} when it has to be read. */
+    private Map<String, Object> cachedRule(String ruleId) {
+        CachedRule cached = this.ruleMetadataCache.get(ruleId);
+        if (cached == null
+                || this.threadPool.relativeTimeInMillis() - cached.readAt() >= RULE_CACHE_TTL.millis()) {
+            return null;
+        }
+        return cached.source();
+    }
+
+    /**
+     * Reads the stored rules behind a set of monitor queries and caches them. A rule that is not
+     * stored is cached as empty, so that its findings do not look for it one by one.
+     *
+     * <p>The query of a standard rule carries the id of its document. The query of a custom rule
+     * carries its Content Manager id, which its copy in the custom space holds as {@code
+     * document.id}, except in a monitor built before 5.1.0 and not rebuilt yet, which carries the id
+     * of that copy. So the rules are read by document id first, and what is left is searched.
+     *
+     * @param ruleIds the ids of the queries.
+     * @param listener receives the rules found, by query id.
+     */
+    private void fetchRules(
+            Set<String> ruleIds, ActionListener<Map<String, Map<String, Object>>> listener) {
         MultiGetRequest mget = new MultiGetRequest();
-        for (String ruleId : uncachedRuleIds) {
+        for (String ruleId : ruleIds) {
             mget.add(new MultiGetRequest.Item(Rule.PRE_PACKAGED_RULES_INDEX, ruleId));
             mget.add(new MultiGetRequest.Item(Rule.CUSTOM_RULES_INDEX, ruleId));
         }
-
         try {
             this.client.multiGet(
                     mget,
                     ActionListener.wrap(
                             response -> {
-                                // Take the first valid hit per rule ID
-                                Map<String, Map<String, Object>> fetched = new HashMap<>();
+                                Map<String, Map<String, Object>> found = new HashMap<>();
+                                Set<String> unread = new HashSet<>();
                                 for (MultiGetItemResponse item : response.getResponses()) {
-                                    String ruleId = item.getId();
-                                    if (fetched.containsKey(ruleId)) continue;
-                                    if (!item.isFailed() && item.getResponse().isExists()) {
-                                        fetched.put(ruleId, item.getResponse().getSourceAsMap());
+                                    if (item.isFailed()) {
+                                        if (ExceptionsHelper.unwrap(
+                                                        item.getFailure().getFailure(), IndexNotFoundException.class)
+                                                == null) {
+                                            unread.add(item.getId());
+                                        }
+                                    } else if (item.getResponse().isExists()) {
+                                        found.putIfAbsent(item.getId(), item.getResponse().getSourceAsMap());
                                     }
                                 }
-                                for (String ruleId : uncachedRuleIds) {
-                                    this.ruleMetadataCache.put(ruleId, fetched.getOrDefault(ruleId, Map.of()));
+                                Set<String> left = new LinkedHashSet<>(ruleIds);
+                                left.removeAll(found.keySet());
+                                if (left.isEmpty()) {
+                                    this.cacheRules(found);
+                                    listener.onResponse(found);
+                                    return;
                                 }
-                                this.buildAllFindingsAndComplete(
-                                        finding, docIds, eventSources, categories, queries, onComplete);
+                                this.searchCustomRules(
+                                        left,
+                                        ActionListener.wrap(
+                                                custom -> {
+                                                    found.putAll(custom);
+                                                    left.removeAll(custom.keySet());
+                                                    // A rule whose read failed may well exist.
+                                                    left.removeAll(unread);
+                                                    left.forEach(ruleId -> found.put(ruleId, Map.of()));
+                                                    this.cacheRules(found);
+                                                    listener.onResponse(found);
+                                                },
+                                                e -> {
+                                                    // The finding may match standard rules too, which were read.
+                                                    log.warn("Failed to read the metadata of custom rules {}", left, e);
+                                                    this.cacheRules(found);
+                                                    listener.onResponse(found);
+                                                }));
                             },
-                            e -> {
-                                log.warn(
-                                        "Failed to fetch rule metadata for finding {}, indexing without rule fields",
-                                        finding.getId(),
-                                        e);
-                                for (String ruleId : uncachedRuleIds) {
-                                    this.ruleMetadataCache.putIfAbsent(ruleId, Map.of());
-                                }
-                                this.buildAllFindingsAndComplete(
-                                        finding, docIds, eventSources, categories, queries, onComplete);
-                            }));
+                            listener::onFailure));
         } catch (Exception e) {
             // Synchronous failure (e.g. thread pool rejection) before the listener is wired in.
-            // Fall back to building without rule metadata so the in-flight permit is not leaked.
-            log.warn(
-                    "Failed to submit rule-metadata MultiGet for finding {}, indexing without rule fields",
-                    finding.getId(),
-                    e);
-            for (String ruleId : uncachedRuleIds) {
-                this.ruleMetadataCache.putIfAbsent(ruleId, Map.of());
-            }
-            this.buildAllFindingsAndComplete(
-                    finding, docIds, eventSources, categories, queries, onComplete);
+            listener.onFailure(e);
         }
+    }
+
+    /** Reads the custom space copy of the rules with the given Content Manager ids. */
+    @SuppressWarnings("unchecked")
+    private void searchCustomRules(
+            Set<String> ruleIds, ActionListener<Map<String, Map<String, Object>>> listener) {
+        SearchRequest request =
+                new SearchRequest(Rule.CUSTOM_RULES_INDEX)
+                        .indicesOptions(IndicesOptions.lenientExpandOpenHidden())
+                        .preference(Preference.PRIMARY_FIRST.type())
+                        .source(
+                                new SearchSourceBuilder()
+                                        .query(
+                                                QueryBuilders.boolQuery()
+                                                        .filter(
+                                                                QueryBuilders.termsQuery(
+                                                                        Rule.RULE + "." + Rule.DOCUMENT_ID_FIELD, ruleIds))
+                                                        .filter(
+                                                                QueryBuilders.termQuery(
+                                                                        Rule.RULE + "." + Rule.SPACE_FIELD, "custom")))
+                                        .size(10000));
+        try {
+            this.client.search(
+                    request,
+                    ActionListener.wrap(
+                            response -> {
+                                Map<String, Map<String, Object>> found = new HashMap<>();
+                                for (SearchHit hit : response.getHits()) {
+                                    Map<String, Object> source = hit.getSourceAsMap();
+                                    String publicId = WazuhEnrichedFindingService.publicRuleId(source);
+                                    if (publicId != null) {
+                                        found.putIfAbsent(publicId, source);
+                                    }
+                                }
+                                listener.onResponse(found);
+                            },
+                            listener::onFailure));
+        } catch (Exception e) {
+            listener.onFailure(e);
+        }
+    }
+
+    private void cacheRules(Map<String, Map<String, Object>> rules) {
+        long now = this.threadPool.relativeTimeInMillis();
+        rules.forEach(
+                (ruleId, source) -> this.ruleMetadataCache.put(ruleId, new CachedRule(source, now)));
+    }
+
+    /** The body of a stored rule: the rule indices keep each document as {@code {"rule": {...}}}. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> ruleBody(Map<String, Object> source) {
+        return source.get(Rule.RULE) instanceof Map
+                ? (Map<String, Object>) source.get(Rule.RULE)
+                : source;
+    }
+
+    /** The Content Manager id of a stored rule, or {@code null} when it has none. */
+    private static String publicRuleId(Map<String, Object> source) {
+        if (WazuhEnrichedFindingService.ruleBody(source).get(Rule.DOCUMENT)
+                        instanceof Map<?, ?> document
+                && document.get(Rule.ID_FIELD) instanceof String id
+                && !id.isBlank()) {
+            return id;
+        }
+        return null;
     }
 
     /**
@@ -914,12 +1086,14 @@ public class WazuhEnrichedFindingService implements Closeable {
      * permit and stall {@link #findingsQueue} for the rest of the process's lifetime.
      */
     private void buildAllFindingsAndComplete(
-            Finding finding,
+            DetectedFinding detected,
             List<String> docIds,
             List<Map<String, Object>> eventSources,
             List<String> categories,
             List<DocLevelQuery> queries,
+            Map<String, Map<String, Object>> rules,
             Runnable onComplete) {
+        Finding finding = detected.finding();
         try {
             this.threadPool
                     .executor(ThreadPool.Names.GENERIC)
@@ -929,7 +1103,12 @@ public class WazuhEnrichedFindingService implements Closeable {
                                     for (int i = 0; i < docIds.size(); i++) {
                                         try {
                                             this.buildDocAndIndex(
-                                                    finding, categories.get(i), eventSources.get(i), docIds.get(i), queries);
+                                                    detected,
+                                                    categories.get(i),
+                                                    eventSources.get(i),
+                                                    docIds.get(i),
+                                                    queries,
+                                                    rules);
                                         } catch (Exception e) {
                                             log.warn(
                                                     "Failed to build enriched finding for finding {} doc {}",
@@ -958,9 +1137,13 @@ public class WazuhEnrichedFindingService implements Closeable {
 
     /**
      * Builds and indexes the enriched documents for a single triggering event. The per-doc base (full
-     * event-source copy and the {@code event.*} object) is built once and reused across all N rules;
-     * only the {@code wazuh.rule} object varies per rule. When {@code queries} is empty the base doc
-     * is indexed once without rule fields.
+     * event-source copy, the {@code event.*} object and the detector, monitor and finding under
+     * {@code wazuh.*}) is built once and reused across all N rules; only the {@code wazuh.rule}
+     * object varies per rule. When {@code queries} is empty the base doc is indexed once without rule
+     * fields.
+     *
+     * <p>{@code @timestamp} stays the time of the event. When the detector generated the finding is
+     * {@code wazuh.finding.detected_at}.
      *
      * <p>Each document is keyed by {@link #dedupId} over the triggering event and the rule that
      * matched it, which is what makes a reprocessed event rewrite its findings instead of appending
@@ -971,11 +1154,13 @@ public class WazuhEnrichedFindingService implements Closeable {
      */
     @SuppressWarnings("unchecked")
     private void buildDocAndIndex(
-            Finding finding,
+            DetectedFinding detected,
             String category,
             Map<String, Object> eventSource,
             String docId,
-            List<DocLevelQuery> queries) {
+            List<DocLevelQuery> queries,
+            Map<String, Map<String, Object>> rules) {
+        Finding finding = detected.finding();
 
         // Per-doc base, built once and reused across all rules.
         Map<String, Object> doc = new HashMap<>(eventSource);
@@ -993,26 +1178,38 @@ public class WazuhEnrichedFindingService implements Closeable {
         eventObj.put("index", finding.getIndex());
         doc.put("event", eventObj);
 
+        // wazuh.* — keep what the event carries, then say what detected it, and when
+        Map<String, Object> wazuhBase = new HashMap<>();
+        if (eventSource.get("wazuh") instanceof Map) {
+            wazuhBase.putAll((Map<String, Object>) eventSource.get("wazuh"));
+        }
+        if (this.mapsTraceability(category)) {
+            wazuhBase.put(
+                    "detector", Map.of("id", detected.detectorId(), "name", detected.detectorName()));
+            wazuhBase.put("monitor", Map.of("id", finding.getMonitorId()));
+            wazuhBase.put(
+                    "finding",
+                    Map.of("id", finding.getId(), "detected_at", finding.getTimestamp().toString()));
+        }
+        doc.put("wazuh", wazuhBase);
+
         if (queries.isEmpty()) {
             this.indexEnrichedFinding(category, doc, dedupId(finding.getIndex(), docId, null));
             return;
         }
 
-        Object existingWazuh = eventSource.get("wazuh");
         for (DocLevelQuery query : queries) {
             try {
-                Map<String, Object> ruleMetadata =
-                        this.ruleMetadataCache.getOrDefault(query.getId(), Map.of());
+                Map<String, Object> ruleMetadata = rules.getOrDefault(query.getId(), Map.of());
+                String publicId = WazuhEnrichedFindingService.publicRuleId(ruleMetadata);
+                String ruleId = publicId == null ? query.getId() : publicId;
 
-                // wazuh.rule — merge into a fresh copy of the existing wazuh map per rule.
-                Map<String, Object> wazuhObj = new HashMap<>();
-                if (existingWazuh instanceof Map) {
-                    wazuhObj.putAll((Map<String, Object>) existingWazuh);
-                }
-                wazuhObj.put("rule", this.buildRuleObject(query, ruleMetadata, eventSource));
+                // wazuh.rule — added to a fresh copy of the base wazuh map per rule.
+                Map<String, Object> wazuhObj = new HashMap<>(wazuhBase);
+                wazuhObj.put("rule", this.buildRuleObject(ruleId, query, ruleMetadata, eventSource));
                 doc.put("wazuh", wazuhObj);
 
-                this.indexEnrichedFinding(category, doc, dedupId(finding.getIndex(), docId, query.getId()));
+                this.indexEnrichedFinding(category, doc, dedupId(finding.getIndex(), docId, ruleId));
             } catch (Exception e) {
                 log.warn(
                         "Failed to build enriched finding for finding {} doc {} rule {}",
@@ -1026,23 +1223,30 @@ public class WazuhEnrichedFindingService implements Closeable {
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> buildRuleObject(
-            DocLevelQuery query, Map<String, Object> ruleMetadata, Map<String, Object> eventSource) {
+            String ruleId,
+            DocLevelQuery query,
+            Map<String, Object> ruleMetadata,
+            Map<String, Object> eventSource) {
+        Map<String, Object> nested = WazuhEnrichedFindingService.ruleBody(ruleMetadata);
         Map<String, Object> rule = new HashMap<>();
-        rule.put("id", query.getId());
+        rule.put("id", ruleId);
 
-        // Interpolate title and tags against the triggering event
-        rule.put("title", TemplateInterpolator.interpolate(query.getName(), eventSource));
-        rule.put("tags", TemplateInterpolator.interpolateList(query.getTags(), eventSource));
-
-        // The pre-packaged rules index stores each doc as {"rule": {...}}.
-        Map<String, Object> nested = ruleMetadata;
-        if (ruleMetadata.containsKey("rule") && ruleMetadata.get("rule") instanceof Map) {
-            nested = (Map<String, Object>) ruleMetadata.get("rule");
-        }
+        // Interpolate title and tags against the triggering event. The monitor query has both as they
+        // were when the detector was last built, which is not after every change of the rule.
+        String title =
+                nested.get(Rule.METADATA) instanceof Map<?, ?> metadata
+                                && metadata.get(RuleMetadata.TITLE) instanceof String current
+                        ? current
+                        : query.getName();
+        rule.put("title", TemplateInterpolator.interpolate(title, eventSource));
+        rule.put(
+                "tags",
+                TemplateInterpolator.interpolateList(
+                        WazuhEnrichedFindingService.ruleTags(nested, query), eventSource));
 
         // sigma_id is the rule's own upstream Sigma identifier: an optional field of the rule body
-        // that is preserved on import and never changes. It is unrelated to the rules-index _id
-        // backing the doc-level query, which is regenerated on every space transition. Rules that
+        // that is preserved on import and never changes. It is unrelated to the id of the rule. Rules
+        // that
         // declare no upstream identifier have none, so the field is omitted rather than filled with
         // an unrelated id — consistent with level, status, compliance and mitre below.
         Object sigmaId = nested.get("sigma_id");
@@ -1082,6 +1286,63 @@ public class WazuhEnrichedFindingService implements Closeable {
         return rule;
     }
 
+    /**
+     * Whether the findings of a category can say what detected them. The findings mapping is strict,
+     * and after an upgrade a data stream gets the new fields only once the Setup plugin of an elected
+     * cluster manager of this version adds them. A finding that carried them before, which happens on
+     * the upgraded nodes of a rolling upgrade, would be refused and lost.
+     */
+    private boolean mapsTraceability(String category) {
+        String stream = DetectorMonitorConfig.getWazuhFindingsIndex(category);
+        IndexAbstraction findings =
+                this.clusterService.state().metadata().getIndicesLookup().get(stream);
+        IndexMetadata index = findings == null ? null : findings.getWriteIndex();
+        if (index == null) {
+            // Created by the first finding, from the current template.
+            return true;
+        }
+        FindingsMapping known = this.findingsMappings.get(stream);
+        if (known == null
+                || !known.index().equals(index.getIndexUUID())
+                || known.version() != index.getMappingVersion()) {
+            // Reading the mapping parses all of it, so it is read once per version.
+            known =
+                    new FindingsMapping(
+                            index.getIndexUUID(),
+                            index.getMappingVersion(),
+                            WazuhEnrichedFindingService.mapsTraceability(index.mapping()));
+            this.findingsMappings.put(stream, known);
+        }
+        return known.traceability();
+    }
+
+    /**
+     * Whether a findings mapping is recent enough; one without a version is not the Setup plugin's.
+     */
+    private static boolean mapsTraceability(MappingMetadata mapping) {
+        return mapping == null
+                || !(mapping.sourceAsMap().get("_meta") instanceof Map<?, ?> meta)
+                || !(meta.get("schema_version") instanceof Number version)
+                || version.intValue() >= TRACEABILITY_SCHEMA_VERSION;
+    }
+
+    /**
+     * The tags of a rule as a detector gives them to its monitor query: its level, its integration
+     * and then its own tags. Those of the query are used when the stored rule is not available.
+     */
+    private static List<String> ruleTags(Map<String, Object> rule, DocLevelQuery query) {
+        if (!(rule.get(Rule.LEVEL) instanceof String level)
+                || !(rule.get(Rule.CATEGORY) instanceof String category)
+                || !(rule.get(Rule.TAGS) instanceof List<?> stored)) {
+            return query.getTags();
+        }
+        List<String> tags = new ArrayList<>(List.of(level, category));
+        for (Object tag : stored) {
+            tags.add(String.valueOf(tag instanceof Map<?, ?> value ? value.get("value") : tag));
+        }
+        return tags;
+    }
+
     // ── Step 4: buffer and bulk-index to wazuh-findings-v5-{category}-* ──────
 
     /**
@@ -1097,13 +1358,10 @@ public class WazuhEnrichedFindingService implements Closeable {
      * 128 bits and base64url-encoded: collision risk stays negligible while the {@code _id} stays
      * short, which matters because every id lives in the terms dictionary of its backing index.
      *
-     * <p>{@code ruleId} is the id of the doc-level query backing the match, which is the value the
-     * enriched document carries as {@code wazuh.rule.id}. It is stable for as long as the rule
-     * content is, but it is regenerated on a space transition (see the {@code sigma_id} handling in
-     * {@link #buildRuleObject}), so findings re-emitted after a content update key differently and
-     * are not deduplicated against the earlier copies. That is deliberate: the key matches the
-     * identity the document itself exposes, so a dashboard or a suite check grouping on {@code
-     * (event.doc_id, wazuh.rule.id)} gets the same answer the write path did.
+     * <p>{@code ruleId} is the value the enriched document carries as {@code wazuh.rule.id}: the
+     * Content Manager id of the rule, which promoting or updating the rule does not change. So an
+     * event processed again after a promotion is still deduplicated, and a dashboard or a suite check
+     * grouping on {@code (event.doc_id, wazuh.rule.id)} gets the same answer the write path did.
      *
      * @param eventIndex concrete index holding the triggering event
      * @param eventDocId document id of the triggering event
@@ -1412,5 +1670,18 @@ public class WazuhEnrichedFindingService implements Closeable {
      * read (all of them at first, only the ones not read after a failed attempt) and the number of
      * times they have already been read again.
      */
-    private record PendingRead(Finding finding, List<String> docIds, int attempts) {}
+    private record PendingRead(DetectedFinding detected, List<String> docIds, int attempts) {
+        Finding finding() {
+            return this.detected.finding();
+        }
+    }
+
+    /** A finding with the detector whose monitor generated it, which the finding does not carry. */
+    record DetectedFinding(Finding finding, String detectorId, String detectorName) {}
+
+    /** What the mapping of a write index, at one version, was found to hold. */
+    private record FindingsMapping(String index, long version, boolean traceability) {}
+
+    /** The stored rule, empty when there is none, and when it was read. */
+    private record CachedRule(Map<String, Object> source, long readAt) {}
 }
