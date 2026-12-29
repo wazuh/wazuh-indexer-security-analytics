@@ -23,6 +23,7 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.cluster.routing.Preference;
 import org.opensearch.common.xcontent.LoggingDeprecationHandler;
 import org.opensearch.common.xcontent.XContentFactory;
+import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.rest.RestStatus;
@@ -45,8 +46,10 @@ import org.opensearch.securityanalytics.model.Rule;
 import org.opensearch.transport.client.node.NodeClient;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 import static org.opensearch.core.xcontent.ToXContent.EMPTY_PARAMS;
 
@@ -93,6 +96,36 @@ public class RestSearchRuleAction extends BaseRestHandler {
                 client.execute(SearchRuleAction.INSTANCE, searchRuleRequest, searchRuleResponse(channel));
     }
 
+    /**
+     * Writes a rule search response with the {@code _id} of each hit replaced by the id users know
+     * the rule by. The {@code _id} of a custom rule document is internal: each space has its own copy
+     * of the rule, told apart by {@code _source.space}, and promoting the rule can give the copy a
+     * new one.
+     *
+     * @param response the search response.
+     * @param publicIds the public id of each hit, in order; the hits past its end keep their id.
+     * @param builder the builder to write the response to.
+     * @return the builder.
+     */
+    @SuppressWarnings("unchecked")
+    static XContentBuilder withPublicIds(
+            SearchResponse response, List<String> publicIds, XContentBuilder builder) throws IOException {
+        Map<String, Object> body =
+                XContentHelper.convertToMap(
+                                BytesReference.bytes(
+                                        response.toXContent(XContentFactory.jsonBuilder(), EMPTY_PARAMS)),
+                                true,
+                                XContentType.JSON)
+                        .v2();
+        Map<String, Object> hits = (Map<String, Object>) body.get("hits");
+        List<Map<String, Object>> hitList =
+                hits == null ? List.of() : (List<Map<String, Object>>) hits.get("hits");
+        for (int i = 0; i < Math.min(hitList.size(), publicIds.size()); i++) {
+            hitList.get(i).put("_id", publicIds.get(i));
+        }
+        return builder.map(body);
+    }
+
     private RestResponseListener<SearchResponse> searchRuleResponse(RestChannel channel) {
         return new RestResponseListener<>(channel) {
             @Override
@@ -101,6 +134,8 @@ public class RestSearchRuleAction extends BaseRestHandler {
                     return new BytesRestResponse(RestStatus.REQUEST_TIMEOUT, "Search request timed out");
                 }
 
+                // The id users know each rule by, in the order of the hits.
+                List<String> publicIds = new ArrayList<>();
                 try {
                     for (SearchHit hit : response.getHits()) {
                         XContentParser xcp =
@@ -114,12 +149,13 @@ public class RestSearchRuleAction extends BaseRestHandler {
                         Rule rule = Rule.docParse(xcp, hit.getId(), hit.getVersion());
                         XContentBuilder xcb = rule.toXContent(XContentFactory.jsonBuilder(), EMPTY_PARAMS);
                         hit.sourceRef(BytesReference.bytes(xcb));
+                        publicIds.add(rule.getPublicId());
                     }
                 } catch (Exception ex) {
                     log.info("The rule parsing failed. Will return response as is.");
                 }
                 return new BytesRestResponse(
-                        RestStatus.OK, response.toXContent(channel.newBuilder(), EMPTY_PARAMS));
+                        RestStatus.OK, withPublicIds(response, publicIds, channel.newBuilder()));
             }
         };
     }

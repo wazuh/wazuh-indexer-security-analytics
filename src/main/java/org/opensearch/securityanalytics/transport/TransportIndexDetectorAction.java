@@ -246,6 +246,32 @@ public class TransportIndexDetectorAction
         return enabled;
     }
 
+    /**
+     * Adds a stored rule to the rules a detector compiles, under the id users know it by ({@link
+     * Rule#getPublicId()}). The rule keeps that id from here on, so it is the id of its monitor
+     * query, and therefore the rule id of every finding and alert the detector produces.
+     *
+     * <p>Alerting keeps one query per id. A second rule with an id already present would silently
+     * replace the first one, so it is left out and reported instead. The Content Manager generates
+     * the id of every rule a user creates, so this does not happen with content created through its
+     * API.
+     *
+     * @param rule the rule, as stored.
+     * @param rules the rules of the detector so far, as (id, rule) pairs.
+     */
+    static void addRule(Rule rule, List<Pair<String, Rule>> rules) {
+        String publicId = rule.getPublicId();
+        if (rules.stream().anyMatch(other -> other.getLeft().equals(publicId))) {
+            log.warn(
+                    "Rule document [{}] is not added to the detector: rule [{}] is already part of it",
+                    rule.getId(),
+                    publicId);
+            return;
+        }
+        rule.setId(publicId);
+        rules.add(Pair.of(publicId, rule));
+    }
+
     private final Client client;
 
     private final NamedXContentRegistry xContentRegistry;
@@ -2747,10 +2773,7 @@ public class TransportIndexDetectorAction
                                                             LoggingDeprecationHandler.INSTANCE,
                                                             hit.getSourceAsString());
 
-                                    Rule rule = Rule.docParse(xcp, hit.getId(), hit.getVersion());
-                                    String id = hit.getId();
-
-                                    queries.add(Pair.of(id, rule));
+                                    addRule(Rule.docParse(xcp, hit.getId(), hit.getVersion()), queries);
                                 }
 
                                 if (TransportIndexDetectorAction.this.ruleIndices.ruleIndexExists(false)) {
@@ -2916,6 +2939,9 @@ public class TransportIndexDetectorAction
                             }
 
                             try {
+                                // Before 5.1.0 a trigger had to name a custom rule by its document id, which
+                                // was the id of its query, to fire for it.
+                                Map<String, String> publicIds = new HashMap<>();
                                 for (SearchHit hit : hits) {
                                     XContentParser xcp =
                                             XContentType.JSON
@@ -2926,10 +2952,13 @@ public class TransportIndexDetectorAction
                                                             hit.getSourceAsString());
 
                                     Rule rule = Rule.docParse(xcp, hit.getId(), hit.getVersion());
-                                    String id = hit.getId();
-
-                                    queries.add(Pair.of(id, rule));
+                                    publicIds.put(hit.getId(), rule.getPublicId());
+                                    addRule(rule, queries);
                                 }
+                                detector.setTriggers(
+                                        detector.getTriggers().stream()
+                                                .map(trigger -> trigger.withRuleIds(publicIds))
+                                                .collect(Collectors.toList()));
 
                                 AsyncIndexDetectorsAction.this.resolveRuleFieldNamesAndUpsertMonitorFromQueries(
                                         queries, detector, logIndex, listener);

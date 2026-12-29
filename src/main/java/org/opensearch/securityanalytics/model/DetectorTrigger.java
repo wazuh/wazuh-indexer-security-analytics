@@ -452,6 +452,23 @@ public class DetectorTrigger implements Writeable, ToXContentObject {
         return ruleIds;
     }
 
+    /**
+     * Copies the trigger with the ids of its rules replaced.
+     *
+     * @param newIds the new id of each rule to replace, by its current id; other ids are kept.
+     * @return the copy, or this trigger when none of its rules is replaced.
+     */
+    public DetectorTrigger withRuleIds(Map<String, String> newIds) {
+        if (ruleIds.stream().noneMatch(newIds::containsKey)) {
+            return this;
+        }
+        List<String> replaced = ruleIds.stream()
+                .map(ruleId -> newIds.getOrDefault(ruleId, ruleId))
+                .distinct()
+                .collect(Collectors.toList());
+        return new DetectorTrigger(id, name, severity, ruleTypes, replaced, ruleSeverityLevels, tags, actions, detectionTypes);
+    }
+
     public List<String> getRuleSeverityLevels() {
         return ruleSeverityLevels;
     }
